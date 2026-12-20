@@ -1,0 +1,20 @@
+{
+  "services": {
+    "mi-cine-local": {
+      "name": "Mi Cine Local",
+      "executable": "D:\\mil weas\\miniproyectos\\verpeliculas\\MiCineLocal.exe",
+      "cwd": "D:\\mil weas\\miniproyectos\\verpeliculas",
+      "process_name": "MiCineLocal.exe",
+      "args": [],
+      "url_hint": "",
+      "hide_console": false,
+      "now_bar": {
+        "mode": "metric",
+        "title": "Mi Cine Local",
+        "subtitle_running": "Servidor activo en PC",
+        "subtitle_stopped": "Servidor detenido",
+        "accent": "#22c55e"
+      }
+    }
+  }
+}

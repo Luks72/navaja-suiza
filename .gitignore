@@ -1,0 +1,23 @@
+# Navaja Suiza — Secretos, entornos locales y logs (NUNCA subir a GitHub)
+pc_bridge/config.local.json
+pc_bridge/.venv/
+pc_bridge/logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Logs y archivos temporales
+*.log
+*.tmp
+
+# Sistema operativo / Editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
