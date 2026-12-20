@@ -416,7 +416,7 @@ class NavajaBridge:
                             self._active_response = response
 
                         for raw_line in response.iter_lines(
-                            chunk_size=1024, decode_unicode=True
+                            chunk_size=1, decode_unicode=True
                         ):
                             if self.stop_event.is_set():
                                 break
