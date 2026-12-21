@@ -226,7 +226,7 @@ const client = new MqttClient({
 async function triggerPing({ silent = false } = {}) {
   if (!isConfigured()) {
     if (!silent) {
-      showToast("Configura HiveMQ Cloud, topic_base y token primero en Ajustes.", "warning");
+      showToast("Configura el broker MQTT, topic_base y token primero en Ajustes.", "warning");
       window.location.hash = "#/settings";
     }
     return;
@@ -234,7 +234,7 @@ async function triggerPing({ silent = false } = {}) {
 
   if (!client.isReady) {
     if (!silent) {
-      showToast("Conectando al broker HiveMQ Cloud...", "info");
+      showToast("Conectando al broker MQTT...", "info");
       client.connect();
     }
     return;
@@ -356,7 +356,7 @@ function renderHomeView(appEl) {
       : `
         <div class="banner">
           <div class="banner-text">
-            <strong>Configura tu conexión MQTT (HiveMQ Cloud)</strong>
+            <strong>Configura tu conexión MQTT (EMQX Cloud Serverless)</strong>
             Pega tus credenciales o importa tu <code>config.local.json</code> (solo se guardan en este navegador).
           </div>
           <a href="#/settings" class="btn btn--sm btn--primary">Ajustes</a>
@@ -525,15 +525,15 @@ function renderSettingsView(appEl) {
     </div>
 
     <form id="settings-form" class="panel">
-      <h2 class="panel-title">Broker MQTT (HiveMQ Cloud WSS)</h2>
+      <h2 class="panel-title">Broker MQTT (EMQX Cloud WSS)</h2>
 
       <div class="field">
-        <label class="field-label" for="cfg-host">Cluster URL (<code>mqtt_host</code>)</label>
+        <label class="field-label" for="cfg-host">Dirección del broker (<code>mqtt_host</code>)</label>
         <input
           id="cfg-host"
           type="text"
           class="input input--mono"
-          placeholder="abc123.s1.eu.hivemq.cloud"
+          placeholder="abc123.ala.us-east-1.emqxsl.com"
           value="${escapeHtml(cfg.mqttHost)}"
           autocomplete="off"
           spellcheck="false"
@@ -562,7 +562,7 @@ function renderSettingsView(appEl) {
             id="cfg-pass"
             type="password"
             class="input input--mono"
-            placeholder="Contraseña de HiveMQ Access Management"
+            placeholder="Contraseña creada en Access Control"
             value="${escapeHtml(cfg.mqttPassword)}"
             autocomplete="off"
             spellcheck="false"
@@ -616,8 +616,9 @@ function renderSettingsView(appEl) {
             type="number"
             class="input input--mono"
             value="${escapeHtml(cfg.mqttWsPort)}"
-            placeholder="8884"
+            placeholder="8084"
           />
+          <div class="field-hint">EMQX Cloud Serverless usa <code>8084</code>.</div>
         </div>
         <div class="toggle-row" style="margin-top:12px;">
           <div>
@@ -762,7 +763,7 @@ function renderSettingsView(appEl) {
       token: tokenInput.value,
       nowBarAutoSync: nowBarAutoInput.checked,
     });
-    applyConfigAndReconnect(saved, "Configuración guardada. Conectando a HiveMQ Cloud...");
+    applyConfigAndReconnect(saved, "Configuración guardada. Conectando al broker MQTT...");
   });
 
   clearBtn.addEventListener("click", () => {

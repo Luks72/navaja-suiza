@@ -2,13 +2,13 @@
  * Cliente MQTT 3.1.1 sobre WebSockets seguros (WSS) en JavaScript puro
  * + verificación HMAC-SHA256 del token + puente opcional window.NavajaNative.
  *
- * Compatible con HiveMQ Cloud Serverless (wss://<host>:8884/mqtt, subprotocolo "mqtt")
+ * Compatible con EMQX Cloud Serverless (wss://<host>:8084/mqtt, subprotocolo "mqtt")
  * y cualquier broker MQTT 3.1.1 con WebSockets TLS, sin dependencias externas ni build step.
  */
 
 const CONFIG_STORAGE_KEY = "navaja_suiza_config_v2";
 const LEGACY_CONFIG_KEY = "navaja_suiza_config_v1";
-const DEFAULT_WS_PORT = 8884;
+const DEFAULT_WS_PORT = 8084;
 const KEEPALIVE_SECONDS = 45;
 const PING_INTERVAL_MS = 28000;
 
@@ -366,9 +366,9 @@ export function decodeMqttPackets(buffer) {
 const CONNACK_ERRORS = {
   1: "Versión de protocolo MQTT no aceptada.",
   2: "Identificador de cliente rechazado.",
-  3: "Servidor HiveMQ temporalmente no disponible.",
-  4: "Usuario o contraseña de HiveMQ incorrectos.",
-  5: "Sin autorización en HiveMQ (revisa permisos de Access Management).",
+  3: "Servidor MQTT temporalmente no disponible.",
+  4: "Usuario o contraseña MQTT incorrectos.",
+  5: "Sin autorización en el broker MQTT (revisa Access Control / Authentication).",
 };
 
 /* ==========================================================================
@@ -861,7 +861,7 @@ export class MqttClient {
   async sendCommand(action, extra = {}) {
     this._config = loadConfig();
     if (!isConfigured(this._config)) {
-      throw new Error("Completa los datos de HiveMQ Cloud, topic_base y token en Ajustes.");
+      throw new Error("Completa los datos del broker MQTT, topic_base y token en Ajustes.");
     }
     if (!this.isReady) {
       throw new Error("Aún conectando al broker MQTT. Espera un segundo e intenta de nuevo.");

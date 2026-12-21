@@ -153,7 +153,8 @@ def load_config(config_path: Path) -> dict[str, Any]:
     return {
         "mqtt_host": mqtt_host,
         "mqtt_port": int(data.get("mqtt_port", 8883)),
-        "mqtt_ws_port": int(data.get("mqtt_ws_port", 8884)),
+        "mqtt_ws_port": int(data.get("mqtt_ws_port", 8084)),
+        "mqtt_ca_file": str(data.get("mqtt_ca_file", "")).strip(),
         "mqtt_username": mqtt_username,
         "mqtt_password": mqtt_password,
         "topic_base": topic_base,
@@ -398,7 +399,8 @@ class NavajaBridge:
 
         client.username_pw_set(self.mqtt_username, self.mqtt_password)
 
-        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        ca_file = self.config.get("mqtt_ca_file") or certifi.where()
+        ssl_ctx = ssl.create_default_context(cafile=ca_file)
         client.tls_set_context(ssl_ctx)
         client.reconnect_delay_set(min_delay=2, max_delay=60)
 

@@ -4,13 +4,16 @@
     y autoarranque silencioso en Windows para el puente PC de Navaja Suiza.
 
 .PARAMETER MqttHost
-    (Opcional) Cluster URL de HiveMQ Cloud (ej. abc123.s1.eu.hivemq.cloud).
+    (Opcional) Dirección del broker MQTT (ej. abc123.ala.us-east-1.emqxsl.com).
 
 .PARAMETER MqttUsername
-    (Opcional) Usuario de Access Management de HiveMQ Cloud.
+    (Opcional) Usuario creado en Access Control / Authentication del broker.
 
 .PARAMETER MqttPassword
-    (Opcional) Contraseña del usuario de HiveMQ Cloud.
+    (Opcional) Contraseña del usuario MQTT.
+
+.PARAMETER MqttWsPort
+    (Opcional) Puerto WebSocket TLS (8084 en EMQX Cloud Serverless, 8884 en HiveMQ).
 
 .PARAMETER NoStart
     Configura todo pero no lanza el puente automáticamente al finalizar.
@@ -23,6 +26,7 @@ param(
     [string]$MqttHost = "",
     [string]$MqttUsername = "",
     [string]$MqttPassword = "",
+    [int]$MqttWsPort = 0,
     [switch]$NoStart,
     [switch]$SkipAutostart
 )
@@ -146,7 +150,7 @@ if (-not (Test-Path $ConfigLocalPath)) {
     $cfg = [ordered]@{
         mqtt_host         = $exampleCfg.mqtt_host
         mqtt_port         = 8883
-        mqtt_ws_port      = 8884
+        mqtt_ws_port      = 8084
         mqtt_username     = $exampleCfg.mqtt_username
         mqtt_password     = $exampleCfg.mqtt_password
         topic_base        = "navaja-suiza-" + (Get-RandomHex -NumBytes 8)
@@ -162,7 +166,7 @@ else {
     $cfg = [ordered]@{
         mqtt_host         = if ($existing.PSObject.Properties["mqtt_host"] -and $existing.mqtt_host) { [string]$existing.mqtt_host } else { [string]$exampleCfg.mqtt_host }
         mqtt_port         = if ($existing.PSObject.Properties["mqtt_port"] -and $existing.mqtt_port) { [int]$existing.mqtt_port } else { 8883 }
-        mqtt_ws_port      = if ($existing.PSObject.Properties["mqtt_ws_port"] -and $existing.mqtt_ws_port) { [int]$existing.mqtt_ws_port } else { 8884 }
+        mqtt_ws_port      = if ($existing.PSObject.Properties["mqtt_ws_port"] -and $existing.mqtt_ws_port) { [int]$existing.mqtt_ws_port } else { 8084 }
         mqtt_username     = if ($existing.PSObject.Properties["mqtt_username"] -and $existing.mqtt_username) { [string]$existing.mqtt_username } else { [string]$exampleCfg.mqtt_username }
         mqtt_password     = if ($existing.PSObject.Properties["mqtt_password"] -and $existing.mqtt_password) { [string]$existing.mqtt_password } else { [string]$exampleCfg.mqtt_password }
         topic_base        = if ($existing.PSObject.Properties["topic_base"] -and $existing.topic_base) { [string]$existing.topic_base } else { "navaja-suiza-" + (Get-RandomHex -NumBytes 8) }
@@ -178,6 +182,19 @@ else {
 
 if ($MqttHost.Trim()) {
     $cfg.mqtt_host = Normalize-MqttHost -RawHost $MqttHost
+    if ($MqttWsPort -gt 0) {
+        $cfg.mqtt_ws_port = $MqttWsPort
+    }
+    elseif ($cfg.mqtt_host -match "emqx") {
+        $cfg.mqtt_ws_port = 8084
+    }
+    elseif ($cfg.mqtt_host -match "hivemq") {
+        $cfg.mqtt_ws_port = 8884
+    }
+    $needsSave = $true
+}
+elseif ($MqttWsPort -gt 0) {
+    $cfg.mqtt_ws_port = $MqttWsPort
     $needsSave = $true
 }
 if ($MqttUsername.Trim()) {
@@ -236,7 +253,7 @@ if (-not $NoStart) {
     }
     else {
         Write-Host ""
-        Write-Host "[!] Aún faltan tus datos de HiveMQ Cloud en config.local.json." -ForegroundColor Yellow
+        Write-Host "[!] Aún faltan tus datos del broker MQTT (EMQX Cloud Serverless) en config.local.json." -ForegroundColor Yellow
         Write-Host "    Complétalos o vuelve a ejecutar este script pasando:" -ForegroundColor Yellow
         Write-Host "    -MqttHost <cluster> -MqttUsername <usuario> -MqttPassword <clave>" -ForegroundColor White
     }
