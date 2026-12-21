@@ -2,8 +2,8 @@
 
 Sistema personal ultraliviano compuesto por:
 
-1. **Puente PC en Python para Windows (`pc_bridge/`)**: corre silenciosamente en segundo plano (`pythonw.exe`, bandeja del sistema, < 25 MB RAM en reposo), escucha comandos en tiempo real vía SSE desde `ntfy.sh` y controla únicamente ejecutables permitidos en `services.json`.
-2. **Interfaz web PWA estática (`docs/`)**: HTML5 + CSS3 + ES Modules sin pasos de compilación, lista para GitHub Pages (`/docs`), instalable en navegador o Samsung Edge Panel, y preparada para integrarse con una futura micro-APK Android para **Samsung Now Bar**.
+1. **Puente PC en Python para Windows (`pc_bridge/`)**: corre silenciosamente en segundo plano (`pythonw.exe`, bandeja del sistema), conectado por **MQTT sobre TLS (puerto 8883)** a tu cluster gratuito de **HiveMQ Cloud**, con reconexión automática, **Last Will (LWT)** automático si el PC se apaga, y ejecución estrictamente limitada a `services.json`.
+2. **Interfaz web PWA estática (`docs/`)**: HTML5 + CSS3 + ES Modules sin pasos de compilación ni CDNs externos, lista para GitHub Pages (`/docs`), conectada por **MQTT sobre WebSockets seguros (WSS, puerto 8884)** y preparada para una futura micro-APK Android con **Samsung Now Bar**.
 
 ---
 
@@ -14,12 +14,12 @@ Sistema personal ultraliviano compuesto por:
 ├── .gitignore
 ├── README.md
 ├── pc_bridge/
-│   ├── bridge.py                  # Motor SSE ultraliviano + icono en bandeja + firma de estado
+│   ├── bridge.py                  # Motor MQTT TLS ultraliviano + LWT + icono en bandeja
 │   ├── service_manager.py         # Control seguro de procesos (lista blanca + psutil)
 │   ├── services.json              # Registro editable de programas/servidores permitidos
-│   ├── config.example.json        # Plantilla de configuración
-│   ├── requirements.txt           # Dependencias mínimas
-│   ├── install_windows.ps1        # Crea .venv, genera config.local.json y registra autoarranque
+│   ├── config.example.json        # Plantilla de configuración MQTT + token secreto
+│   ├── requirements.txt           # Dependencias mínimas (paho-mqtt, certifi, psutil, pystray, pillow)
+│   ├── install_windows.ps1        # Crea .venv, configura config.local.json y registra autoarranque
 │   └── uninstall_autostart.ps1    # Quita el autoarranque y detiene el puente
 └── docs/                          # Raíz de GitHub Pages (sin build step)
     ├── index.html
@@ -30,7 +30,7 @@ Sistema personal ultraliviano compuesto por:
     │   └── styles.css
     └── js/
         ├── app.js                 # Router SPA (#/, #/tool/:id, #/settings) + estado reactivo
-        ├── ntfyClient.js          # Cliente publish/subscribe + HMAC + puente window.NavajaNative
+        ├── mqttClient.js          # Cliente MQTT 3.1.1 sobre WSS en JS puro + HMAC + window.NavajaNative
         ├── registry.js            # Registro central de servidores y herramientas
         └── tools/
             ├── serverLauncher.js  # Vista genérica para cualquier servidor del PC
@@ -39,20 +39,18 @@ Sistema personal ultraliviano compuesto por:
 
 ---
 
-## Instalación rápida en Windows
+## Configuración rápida con HiveMQ Cloud Free (2 minutos)
 
-Desde PowerShell, en la raíz del repositorio:
+1. Crea una cuenta gratuita en [console.hivemq.cloud](https://console.hivemq.cloud/) y elige **Create Serverless Cluster** (plan **Free**).
+2. En el panel del cluster, copia tu **Cluster URL** (ej. `abc123.s1.eu.hivemq.cloud`).
+3. En **Access Management**, crea un usuario y contraseña con permisos de publicación y suscripción (ej. `navaja` / tu clave).
+4. En tu PC (PowerShell en la raíz del proyecto), ejecuta:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\pc_bridge\install_windows.ps1
+powershell -ExecutionPolicy Bypass -File .\pc_bridge\install_windows.ps1 -MqttHost "TU_CLUSTER.s1.eu.hivemq.cloud" -MqttUsername "TU_USUARIO" -MqttPassword "TU_CLAVE"
 ```
 
-Este script:
-1. Crea el entorno virtual `pc_bridge\.venv`.
-2. Instala `requests`, `psutil`, `pystray` y `pillow`.
-3. Crea `pc_bridge\config.local.json` (ignorado por Git) con un `topic_base` y un `token` criptográficamente aleatorios.
-4. Registra el acceso directo silencioso en la carpeta `Startup` de Windows usando `pythonw.exe` (sin ventana de consola).
-5. Arranca el puente inmediatamente en la bandeja del sistema.
+5. Abre la web en tu celular (`#/settings`) e importa el JSON de `pc_bridge\config.local.json` (o ingresa los campos manualmente).
 
 Para quitar el autoarranque más adelante:
 
@@ -62,19 +60,12 @@ powershell -ExecutionPolicy Bypass -File .\pc_bridge\uninstall_autostart.ps1
 
 ---
 
-## Publicar la web en GitHub Pages
-
-1. Sube este repositorio a GitHub (`.gitignore` protege `pc_bridge/config.local.json`, `.venv/` y `logs/`).
-2. Ve a **Settings → Pages → Build and deployment**.
-3. Selecciona **Deploy from a branch**, rama `main` y carpeta **`/docs`**.
-4. Abre la URL publicada en tu celular o PC, entra en **`#/settings`** y pega el `topic_base` y `token` de `pc_bridge/config.local.json`.
-
----
-
 ## Seguridad y canales
 
-- **Comandos (Web → PC)**: `<topic_base>-cmd`. Cada mensaje incluye `token`, validado en tiempo constante con `hmac.compare_digest`. Nunca se ejecutan comandos arbitrarios ni se usa `shell=True`.
-- **Estados y telemetría (PC → Web / Now Bar)**: `<topic_base>-status`. Incluye firma `auth = HMAC-SHA256(token, "<event>:<timestamp>")` para verificar autenticidad en el navegador **sin exponer el token secreto** en el canal de estado.
+- **Capa 1 (Transporte):** Conexión TLS cifrada con usuario/contraseña privados en tu cluster de HiveMQ Cloud (MQTTS `:8883` desde el PC, WSS `:8884/mqtt` desde el navegador).
+- **Capa 2 (Aplicación):**
+  - **Comandos (Web → PC)**: `<topic_base>/cmd`. Cada mensaje incluye `token`, validado en tiempo constante con `hmac.compare_digest`. Nunca se ejecutan comandos arbitrarios ni `shell=True`.
+  - **Estados y telemetría (PC → Web / Now Bar)**: `<topic_base>/status` (retenido + Last Will). Incluye firma `auth = HMAC-SHA256(token, "<event>:<timestamp>")` sin exponer el token en el canal de estado.
 
 ---
 
@@ -96,10 +87,3 @@ powershell -ExecutionPolicy Bypass -File .\pc_bridge\uninstall_autostart.ps1
 ```js
 { id: "mi-servidor-musica", name: "Mi Música Local", description: "Streaming de audio local.", category: "servers", icon: "🎵", renderer: "serverLauncher", serviceId: "mi-servidor-musica" }
 ```
-
----
-
-## Integración futura con Samsung Now Bar (micro-APK)
-
-- Todos los mensajes de `<topic_base>-status` incluyen el bloque `now_bar` estándar (`active`, `id`, `mode`, `title`, `subtitle`, `progress`, `max`, `accent`).
-- En el frontend web, cuando exista un puente nativo inyectado en el WebView (`window.NavajaNative?.updateNowBar(payload)`), la app enviará automáticamente o bajo demanda el estado en vivo hacia la burbuja de Samsung Now Bar.

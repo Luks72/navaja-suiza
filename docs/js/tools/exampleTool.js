@@ -103,7 +103,7 @@ export function render(container, context) {
     elRamBar.style.width = `${Math.max(0, Math.min(100, ram))}%`;
 
     elLatency.textContent = state.lastPingMs ? `Ping: ${state.lastPingMs} ms` : "Ping: --";
-    elSse.textContent = `SSE: ${state.sseState}`;
+    elSse.textContent = `MQTT: ${state.sseState}`;
     elTs.textContent = `Último reporte: ${formatTime(state.lastTimestamp)}`;
 
     btnPing.disabled = !state.configured;

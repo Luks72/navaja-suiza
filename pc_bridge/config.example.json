@@ -1,9 +1,11 @@
 {
+  "mqtt_host": "tu-cluster.s1.eu.hivemq.cloud",
+  "mqtt_port": 8883,
+  "mqtt_ws_port": 8884,
+  "mqtt_username": "tu-usuario-hivemq",
+  "mqtt_password": "tu-password-hivemq",
   "topic_base": "navaja-suiza-cambia-este-valor-aleatorio",
   "token": "cambia-este-token-secreto-largo",
-  "ntfy_base_url": "https://ntfy.sh",
   "enable_tray": true,
-  "sse_read_timeout_seconds": 90,
-  "reconnect_initial_delay_seconds": 2,
-  "reconnect_max_delay_seconds": 60
+  "keepalive_seconds": 45
 }

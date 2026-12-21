@@ -1,10 +1,10 @@
 /**
  * Navaja Suiza — Router SPA por hash (#/, #/tool/:id, #/settings),
- * tienda de estado reactiva y puente en tiempo real con ntfy.sh.
+ * tienda de estado reactiva y conexión MQTT sobre WebSockets (WSS).
  */
 
 import {
-  NtfyClient,
+  MqttClient,
   clearConfig,
   exportConfigJson,
   importConfigJson,
@@ -13,7 +13,7 @@ import {
   loadConfig,
   saveConfig,
   sendToNowBar,
-} from "./ntfyClient.js";
+} from "./mqttClient.js";
 import { CATEGORIES, TOOLS, getToolById, loadToolModule } from "./registry.js";
 
 const TOOL_PREFS_KEY = "navaja_suiza_tool_prefs_v1";
@@ -51,7 +51,7 @@ function setToolLocalPref(key, value) {
   localStorage.setItem(TOOL_PREFS_KEY, JSON.stringify(prefs));
 }
 
-function showToast(message, type = "info", durationMs = 3400) {
+function showToast(message, type = "info", durationMs = 3800) {
   const root = document.getElementById("toast-root");
   if (!root) return;
   const el = document.createElement("div");
@@ -77,7 +77,7 @@ let currentCleanup = null;
 
 const state = {
   configured: isConfigured(),
-  sseState: "idle",
+  sseState: "idle", // Mantiene el nombre de propiedad por compatibilidad con tools/
   pcOnline: false,
   pcChecking: false,
   lastTimestamp: null,
@@ -86,6 +86,7 @@ const state = {
   services: {},
   nowBar: null,
   lastMessage: "",
+  lastError: "",
   pendingActions: {},
 };
 
@@ -125,23 +126,33 @@ function setPendingAction(key, isPending) {
 }
 
 /* ==========================================================================
-   Cliente ntfy y comandos del puente PC
+   Cliente MQTT WSS y comandos del puente PC
    ========================================================================== */
 
-const client = new NtfyClient({
-  onConnectionChange(sseState) {
-    state.sseState = sseState;
-    if (sseState === "open") {
-      // Al abrir SSE, lanzamos un ping real para confirmar que el PC responde ahora
+const client = new MqttClient({
+  onConnectionChange(connState) {
+    state.sseState = connState;
+    if (connState === "open") {
+      state.lastError = "";
+      // Al conectar al broker MQTT, lanzamos un ping real para medir latencia y confirmar PC vivo
       triggerPing({ silent: true });
+    } else if (connState === "auth_error" || connState === "error") {
+      state.pcChecking = false;
+      state.pcOnline = false;
     }
     notifyListeners();
   },
 
-  onStatusMessage(payload) {
+  onError(errMsg) {
+    state.lastError = errMsg;
+    showToast(errMsg, "error", 5000);
+    notifyListeners();
+  },
+
+  onStatusMessage(payload, meta = {}) {
     const nowSec = Math.floor(Date.now() / 1000);
     const payloadTs = Number(payload.timestamp || 0);
-    const isFresh = payloadTs > 0 && Math.abs(nowSec - payloadTs) <= 25;
+    const isFresh = !meta.retained && payloadTs > 0 && Math.abs(nowSec - payloadTs) <= 30;
     const reqId = payload.request_id || null;
     const matchedRequest = reqId && pendingPingMap.has(reqId);
 
@@ -173,8 +184,7 @@ const client = new NtfyClient({
       delete state.pendingActions[`service:${payload.target_service}`];
     }
 
-    // Solo marcamos PC Online si el mensaje es reciente o responde a una solicitud activa,
-    // o si explícitamente indica pc_online: false (cierre limpio del puente).
+    // Si es LWT o cierre limpio (pc_online: false), actualizamos inmediatamente
     if (payload.pc_online === false) {
       state.pcOnline = false;
       state.pcChecking = false;
@@ -216,8 +226,16 @@ const client = new NtfyClient({
 async function triggerPing({ silent = false } = {}) {
   if (!isConfigured()) {
     if (!silent) {
-      showToast("Configura tu topic_base y token primero en Ajustes.", "warning");
+      showToast("Configura HiveMQ Cloud, topic_base y token primero en Ajustes.", "warning");
       window.location.hash = "#/settings";
+    }
+    return;
+  }
+
+  if (!client.isReady) {
+    if (!silent) {
+      showToast("Conectando al broker HiveMQ Cloud...", "info");
+      client.connect();
     }
     return;
   }
@@ -306,9 +324,15 @@ function updateTopBar(snapshot) {
     return;
   }
 
-  if (snapshot.pcChecking) {
+  if (snapshot.sseState === "auth_error") {
+    pill.className = "status-pill status-pill--offline";
+    label.textContent = "Error clave";
+    return;
+  }
+
+  if (snapshot.sseState === "connecting" || snapshot.sseState === "reconnecting" || snapshot.pcChecking) {
     pill.className = "status-pill status-pill--checking";
-    label.textContent = "Consultando...";
+    label.textContent = snapshot.pcChecking ? "Consultando..." : "Conectando...";
     return;
   }
 
@@ -332,8 +356,8 @@ function renderHomeView(appEl) {
       : `
         <div class="banner">
           <div class="banner-text">
-            <strong>Configura tu conexión con el PC</strong>
-            Pega tu <code>topic_base</code> y <code>token</code> de <code>config.local.json</code> (solo se guardan en este navegador).
+            <strong>Configura tu conexión MQTT (HiveMQ Cloud)</strong>
+            Pega tus credenciales o importa tu <code>config.local.json</code> (solo se guardan en este navegador).
           </div>
           <a href="#/settings" class="btn btn--sm btn--primary">Ajustes</a>
         </div>
@@ -351,7 +375,13 @@ function renderHomeView(appEl) {
                 : ""
             }
           </div>
-          <span>${snapshot.pcOnline ? "Puente activo" : snapshot.pcChecking ? "Verificando..." : "Sin respuesta del PC"}</span>
+          <span>${
+            snapshot.pcOnline
+              ? "Puente activo"
+              : snapshot.pcChecking || snapshot.sseState === "connecting"
+              ? "Conectando..."
+              : snapshot.lastError || "Sin respuesta del PC"
+          }</span>
         </div>
       `
       : "";
@@ -490,12 +520,60 @@ function renderSettingsView(appEl) {
       <a href="#/" class="back-btn">← Volver</a>
       <div class="page-title-wrap">
         <h1 class="page-title">Configuración</h1>
-        <p class="page-subtitle">Credenciales guardadas únicamente en localStorage de este navegador.</p>
+        <p class="page-subtitle">Guardado únicamente en localStorage de este navegador.</p>
       </div>
     </div>
 
     <form id="settings-form" class="panel">
-      <h2 class="panel-title">Conexión ntfy.sh</h2>
+      <h2 class="panel-title">Broker MQTT (HiveMQ Cloud WSS)</h2>
+
+      <div class="field">
+        <label class="field-label" for="cfg-host">Cluster URL (<code>mqtt_host</code>)</label>
+        <input
+          id="cfg-host"
+          type="text"
+          class="input input--mono"
+          placeholder="abc123.s1.eu.hivemq.cloud"
+          value="${escapeHtml(cfg.mqttHost)}"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="cfg-user">Usuario MQTT (<code>mqtt_username</code>)</label>
+        <input
+          id="cfg-user"
+          type="text"
+          class="input input--mono"
+          placeholder="navaja"
+          value="${escapeHtml(cfg.mqttUsername)}"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="cfg-pass">Contraseña MQTT (<code>mqtt_password</code>)</label>
+        <div class="input-row">
+          <input
+            id="cfg-pass"
+            type="password"
+            class="input input--mono"
+            placeholder="Contraseña de HiveMQ Access Management"
+            value="${escapeHtml(cfg.mqttPassword)}"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button id="btn-toggle-pass" type="button" class="btn btn--sm">Ver</button>
+        </div>
+      </div>
+
+      <div class="divider"></div>
+      <h2 class="panel-title">Seguridad Navaja Suiza</h2>
 
       <div class="field">
         <label class="field-label" for="cfg-topic">Topic base (<code>topic_base</code>)</label>
@@ -530,15 +608,15 @@ function renderSettingsView(appEl) {
       </div>
 
       <details>
-        <summary>Opciones avanzadas (servidor ntfy y Now Bar)</summary>
+        <summary>Opciones avanzadas (puerto WSS y Now Bar)</summary>
         <div class="field" style="margin-top:12px;">
-          <label class="field-label" for="cfg-base-url">Servidor ntfy</label>
+          <label class="field-label" for="cfg-ws-port">Puerto WebSocket TLS (<code>mqtt_ws_port</code>)</label>
           <input
-            id="cfg-base-url"
-            type="url"
+            id="cfg-ws-port"
+            type="number"
             class="input input--mono"
-            value="${escapeHtml(cfg.ntfyBaseUrl)}"
-            placeholder="https://ntfy.sh"
+            value="${escapeHtml(cfg.mqttWsPort)}"
+            placeholder="8884"
           />
         </div>
         <div class="toggle-row" style="margin-top:12px;">
@@ -564,7 +642,7 @@ function renderSettingsView(appEl) {
     <section class="panel">
       <h2 class="panel-title">Exportar / Importar configuración (JSON)</h2>
       <p class="field-hint" style="margin-top:0; margin-bottom:12px;">
-        Útil para copiar rápido tus credenciales al celular o restaurarlas. También acepta el contenido de <code>pc_bridge/config.local.json</code>.
+        Forma más rápida: copia todo el texto de <code>pc_bridge/config.local.json</code>, pégalo abajo y pulsa <strong>Importar JSON pegado</strong>.
       </p>
 
       <div class="actions-inline" style="margin-bottom:12px;">
@@ -577,11 +655,11 @@ function renderSettingsView(appEl) {
       </div>
 
       <div class="field">
-        <label class="field-label" for="cfg-import-text">O pega aquí tu JSON de configuración:</label>
+        <label class="field-label" for="cfg-import-text">Pega aquí tu JSON de configuración:</label>
         <textarea
           id="cfg-import-text"
           class="textarea textarea--mono"
-          placeholder='{"topic_base": "navaja-suiza-...", "token": "..."}'
+          placeholder='{"mqtt_host": "...", "mqtt_username": "...", "mqtt_password": "...", "topic_base": "...", "token": "..."}'
         ></textarea>
       </div>
       <button id="btn-import-paste" type="button" class="btn btn--sm">Importar JSON pegado</button>
@@ -594,11 +672,15 @@ function renderSettingsView(appEl) {
   `;
 
   const form = appEl.querySelector("#settings-form");
+  const hostInput = appEl.querySelector("#cfg-host");
+  const userInput = appEl.querySelector("#cfg-user");
+  const passInput = appEl.querySelector("#cfg-pass");
   const topicInput = appEl.querySelector("#cfg-topic");
   const tokenInput = appEl.querySelector("#cfg-token");
-  const baseUrlInput = appEl.querySelector("#cfg-base-url");
+  const wsPortInput = appEl.querySelector("#cfg-ws-port");
   const nowBarAutoInput = appEl.querySelector("#cfg-nowbar-auto");
   const channelsPreview = appEl.querySelector("#cfg-channels-preview");
+  const togglePassBtn = appEl.querySelector("#btn-toggle-pass");
   const toggleTokenBtn = appEl.querySelector("#btn-toggle-token");
   const clearBtn = appEl.querySelector("#btn-clear-cfg");
   const exportDownloadBtn = appEl.querySelector("#btn-export-download");
@@ -609,19 +691,20 @@ function renderSettingsView(appEl) {
   const diagEl = appEl.querySelector("#cfg-diag");
 
   function refreshChannelsPreview() {
-    const t = topicInput.value.trim();
+    const t = topicInput.value.trim().replace(/^\/+|\/+$/g, "");
     if (!t) {
-      channelsPreview.textContent = "Canales: <topic_base>-cmd y <topic_base>-status";
+      channelsPreview.textContent = "Canales MQTT: <topic_base>/cmd y <topic_base>/status";
       return;
     }
-    channelsPreview.innerHTML = `Comandos: <code>${escapeHtml(t)}-cmd</code> · Estados: <code>${escapeHtml(t)}-status</code>`;
+    channelsPreview.innerHTML = `Comandos: <code>${escapeHtml(t)}/cmd</code> · Estados: <code>${escapeHtml(t)}/status</code>`;
   }
 
   function updateDiag(snapshot) {
     diagEl.innerHTML = `
-      <span class="mono-tag">SSE: ${escapeHtml(snapshot.sseState)}</span>
+      <span class="mono-tag">MQTT WSS: ${escapeHtml(snapshot.sseState)}</span>
       <span class="mono-tag">PC: ${snapshot.pcOnline ? "Online" : "Offline"}</span>
       <span class="mono-tag">Now Bar Nativo: ${isNativeNowBarAvailable() ? "Sí" : "No (navegador)"}</span>
+      ${snapshot.lastError ? `<span class="mono-tag" style="color:#fecaca;">${escapeHtml(snapshot.lastError)}</span>` : ""}
     `;
   }
 
@@ -629,6 +712,12 @@ function renderSettingsView(appEl) {
   updateDiag(getState());
 
   topicInput.addEventListener("input", refreshChannelsPreview);
+
+  togglePassBtn.addEventListener("click", () => {
+    const showing = passInput.type === "text";
+    passInput.type = showing ? "password" : "text";
+    togglePassBtn.textContent = showing ? "Ver" : "Ocultar";
+  });
 
   toggleTokenBtn.addEventListener("click", () => {
     const showing = tokenInput.type === "text";
@@ -642,9 +731,14 @@ function renderSettingsView(appEl) {
     state.services = {};
     state.lastTimestamp = null;
     state.lastPingMs = null;
+    state.lastError = "";
+
+    hostInput.value = savedCfg.mqttHost;
+    userInput.value = savedCfg.mqttUsername;
+    passInput.value = savedCfg.mqttPassword;
     topicInput.value = savedCfg.topicBase;
     tokenInput.value = savedCfg.token;
-    baseUrlInput.value = savedCfg.ntfyBaseUrl;
+    wsPortInput.value = savedCfg.mqttWsPort;
     nowBarAutoInput.checked = savedCfg.nowBarAutoSync;
     refreshChannelsPreview();
 
@@ -660,12 +754,15 @@ function renderSettingsView(appEl) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const saved = saveConfig({
+      mqttHost: hostInput.value,
+      mqttWsPort: wsPortInput.value,
+      mqttUsername: userInput.value,
+      mqttPassword: passInput.value,
       topicBase: topicInput.value,
       token: tokenInput.value,
-      ntfyBaseUrl: baseUrlInput.value,
       nowBarAutoSync: nowBarAutoInput.checked,
     });
-    applyConfigAndReconnect(saved, "Configuración guardada. Conectando con el PC...");
+    applyConfigAndReconnect(saved, "Configuración guardada. Conectando a HiveMQ Cloud...");
   });
 
   clearBtn.addEventListener("click", () => {
@@ -813,7 +910,6 @@ function init() {
   updateTopBar(getState());
   handleRoute();
 
-  // Registro del Service Worker para PWA instalable y carga rápida
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
       navigator.serviceWorker.register("./sw.js").catch((err) => {

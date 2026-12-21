@@ -1,4 +1,4 @@
-const CACHE_NAME = "navaja-suiza-shell-v1";
+const CACHE_NAME = "navaja-suiza-shell-v2";
 
 const SHELL_ASSETS = [
   "./",
@@ -6,7 +6,7 @@ const SHELL_ASSETS = [
   "./manifest.json",
   "./css/styles.css",
   "./js/app.js",
-  "./js/ntfyClient.js",
+  "./js/mqttClient.js",
   "./js/registry.js",
   "./js/tools/serverLauncher.js",
   "./js/tools/exampleTool.js",
@@ -44,7 +44,6 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
-  // Nunca interceptar ntfy.sh ni tráfico de otros orígenes (SSE en vivo)
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
