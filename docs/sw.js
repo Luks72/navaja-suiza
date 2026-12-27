@@ -1,4 +1,4 @@
-const CACHE_NAME = "navaja-suiza-shell-v5";
+const CACHE_NAME = "navaja-suiza-shell-v6";
 
 const SHELL_ASSETS = [
   "./",

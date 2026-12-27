@@ -98,6 +98,11 @@ export function render(container, context) {
         </div>
       </div>
 
+      <div id="ib-buffers-row" class="meta-row" style="margin-top: 10px; display: none;">
+        <span id="ib-buf-sw" class="mono-tag">Buffer: --%</span>
+        <span id="ib-buf-dev" class="mono-tag">Device Buffer: --%</span>
+      </div>
+
       <div id="ib-last-log" class="code-box" style="margin-top: 12px; white-space: pre-wrap;">Inicia el monitor real o la simulación (--mock) para ver el progreso aquí.</div>
     </section>
 
@@ -169,6 +174,9 @@ export function render(container, context) {
   const elProgressBar = container.querySelector("#ib-progress-bar");
   const elElapsed = container.querySelector("#ib-elapsed");
   const elEta = container.querySelector("#ib-eta");
+  const elBuffersRow = container.querySelector("#ib-buffers-row");
+  const elBufSw = container.querySelector("#ib-buf-sw");
+  const elBufDev = container.querySelector("#ib-buf-dev");
   const elLastLog = container.querySelector("#ib-last-log");
   const btnReal = container.querySelector("#ib-btn-real");
   const btnMock = container.querySelector("#ib-btn-mock");
@@ -255,6 +263,7 @@ export function render(container, context) {
       elDiscTitle.textContent = "Sin grabación activa";
       elElapsed.textContent = "00:00";
       elEta.textContent = "--:--";
+      elBuffersRow.style.display = "none";
       elSyncLabel.textContent = "Detenido";
       elLastLog.textContent =
         "Pulsa 'Monitor Real' para seguir ImgBurn o 'Simular (--mock)' para probar sin grabar un disco.";
@@ -303,6 +312,23 @@ export function render(container, context) {
         elEta.textContent = "--:--";
       } else {
         elEta.textContent = formatDuration(latestTelemetry.eta_seconds);
+      }
+
+      const hasBuffers =
+        latestTelemetry.buffer_percentage != null ||
+        latestTelemetry.device_buffer_percentage != null;
+      if (hasBuffers && burnRunning) {
+        elBuffersRow.style.display = "flex";
+        elBufSw.textContent =
+          latestTelemetry.buffer_percentage != null
+            ? `Buffer: ${latestTelemetry.buffer_percentage}%`
+            : "Buffer: --%";
+        elBufDev.textContent =
+          latestTelemetry.device_buffer_percentage != null
+            ? `Device Buffer: ${latestTelemetry.device_buffer_percentage}%`
+            : "Device Buffer: --%";
+      } else {
+        elBuffersRow.style.display = "none";
       }
 
       const lastLog = String(latestTelemetry.last_log || "").trim();
