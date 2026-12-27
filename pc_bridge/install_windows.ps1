@@ -97,18 +97,21 @@ function Stop-RunningBridge {
 }
 
 function Get-PrimaryLanIp {
+    $sock = $null
     try {
-        $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.InterfaceAlias -notmatch "Loopback|vEthernet|WSL|VirtualBox|VMware|Tailscale" -and
-                $_.IPAddress -notlike "169.254.*" -and
-                $_.IPAddress -ne "127.0.0.1"
-            } |
-            Sort-Object -Property InterfaceMetric |
-            Select-Object -First 1 -ExpandProperty IPAddress
-        if ($ip) { return $ip }
+        $sock = New-Object System.Net.Sockets.Socket(
+            [System.Net.Sockets.AddressFamily]::InterNetwork,
+            [System.Net.Sockets.SocketType]::Dgram,
+            [System.Net.Sockets.ProtocolType]::Udp
+        )
+        $sock.Connect("10.255.255.255", 1)
+        $ip = ([System.Net.IPEndPoint]$sock.LocalEndPoint).Address.IPAddressToString
+        if ($ip -and -not $ip.StartsWith("127.")) { return $ip }
     }
     catch {
+    }
+    finally {
+        if ($sock) { $sock.Dispose() }
     }
     return "127.0.0.1"
 }
