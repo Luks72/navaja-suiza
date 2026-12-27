@@ -359,16 +359,25 @@ function renderHomeView(appEl) {
 
       const cardsHtml = items
         .map((tool) => {
-          const isServer = Boolean(tool.serviceId);
-          const svc = isServer ? snapshot.services?.[tool.serviceId] : null;
-          const isRunning = Boolean(svc?.running);
+          const trackedIds = Array.isArray(tool.serviceIds)
+            ? tool.serviceIds
+            : tool.serviceId
+            ? [tool.serviceId]
+            : [];
+          const isServer = trackedIds.length > 0;
+          const activeId = trackedIds.find((sid) => Boolean(snapshot.services?.[sid]?.running)) || null;
+          const isRunning = Boolean(activeId);
 
           let badgeHtml = "";
           if (isServer) {
+            const runningLabel =
+              activeId && tool.mockServiceId && activeId === tool.mockServiceId
+                ? "Simulación"
+                : "Activo";
             badgeHtml = `
               <span class="live-badge ${isRunning ? "live-badge--on" : "live-badge--off"}">
                 <span class="live-badge-dot"></span>
-                ${isRunning ? "Activo" : "Apagado"}
+                ${isRunning ? runningLabel : "Apagado"}
               </span>
             `;
           } else {

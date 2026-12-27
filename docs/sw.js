@@ -1,4 +1,4 @@
-const CACHE_NAME = "navaja-suiza-shell-v4";
+const CACHE_NAME = "navaja-suiza-shell-v5";
 
 const SHELL_ASSETS = [
   "./",
@@ -9,6 +9,7 @@ const SHELL_ASSETS = [
   "./js/localClient.js",
   "./js/registry.js",
   "./js/tools/serverLauncher.js",
+  "./js/tools/imgburnViewer.js",
   "./js/tools/exampleTool.js",
   "./icons/icon.svg",
   "./icons/icon-192.png",

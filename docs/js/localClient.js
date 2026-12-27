@@ -513,4 +513,28 @@ export class LocalBridgeClient {
   reloadServices() {
     return this.sendCommand("reload_services");
   }
+
+  async fetchServiceTelemetry(serviceId) {
+    this._config = loadConfig();
+    if (!isConfigured(this._config)) {
+      return { ok: false, available: false };
+    }
+    const baseUrl = this._activeBaseUrl || (await this._resolveReachableUrl());
+    if (!baseUrl) {
+      return { ok: false, available: false };
+    }
+
+    const resp = await fetch(
+      `${baseUrl}/api/service/${encodeURIComponent(serviceId)}/telemetry`,
+      {
+        method: "GET",
+        cache: "no-store",
+        headers: { "X-Navaja-Token": this._config.token },
+      }
+    );
+    if (!resp.ok) {
+      return { ok: false, available: false };
+    }
+    return resp.json();
+  }
 }

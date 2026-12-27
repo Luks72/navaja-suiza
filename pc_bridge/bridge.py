@@ -28,7 +28,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import urlopen
 
 import psutil
 
@@ -340,6 +342,40 @@ class NavajaBridge:
                 except Exception:
                     pass
 
+    def fetch_service_telemetry(self, service_id: str) -> tuple[int, dict[str, Any]]:
+        """Consulta el endpoint JSON local declarado en services.json (lista blanca)."""
+        svc = self.service_manager.get_definition(service_id)
+        if svc is None:
+            return HTTPStatus.NOT_FOUND, {
+                "ok": False,
+                "available": False,
+                "error": "unknown_service",
+            }
+        if not svc.telemetry_url:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "available": False,
+                "error": "telemetry_not_configured",
+            }
+
+        try:
+            with urlopen(svc.telemetry_url, timeout=1.5) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw)
+            return HTTPStatus.OK, {
+                "ok": True,
+                "available": True,
+                "service_id": service_id,
+                "data": data,
+            }
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            return HTTPStatus.OK, {
+                "ok": True,
+                "available": False,
+                "service_id": service_id,
+                "reason": str(exc),
+            }
+
     def execute_command(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Ejecuta únicamente acciones de la lista blanca (ya autenticado)."""
         action = payload.get("action")
@@ -503,6 +539,19 @@ class NavajaBridge:
                         )
                         return
                     self._handle_sse()
+                    return
+
+                if path.startswith("/api/service/") and path.endswith("/telemetry"):
+                    token = self._extract_request_token(query_params)
+                    if not bridge.is_valid_token(token):
+                        self._send_json(
+                            HTTPStatus.UNAUTHORIZED,
+                            {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                        )
+                        return
+                    service_id = unquote(path[len("/api/service/") : -len("/telemetry")]).strip("/")
+                    status_code, data = bridge.fetch_service_telemetry(service_id)
+                    self._send_json(status_code, data)
                     return
 
                 self._serve_static(path)

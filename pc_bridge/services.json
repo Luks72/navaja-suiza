@@ -15,6 +15,45 @@
         "subtitle_stopped": "Servidor detenido",
         "accent": "#22c55e"
       }
+    },
+    "imgburn-viewer": {
+      "name": "ImgBurn Viewer",
+      "executable": "C:\\Users\\Luks\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "cwd": "D:\\mil weas\\miniproyectos\\Imgburn_Viewer",
+      "process_name": "python.exe",
+      "args": [
+        "D:\\mil weas\\miniproyectos\\Imgburn_Viewer\\main.py"
+      ],
+      "url_hint": "http://{host}:8080",
+      "telemetry_url": "http://127.0.0.1:8080/api/status",
+      "hide_console": true,
+      "now_bar": {
+        "mode": "progress",
+        "title": "ImgBurn Viewer",
+        "subtitle_running": "Monitoreando ImgBurn en PC",
+        "subtitle_stopped": "Monitor detenido",
+        "accent": "#38bdf8"
+      }
+    },
+    "imgburn-viewer-mock": {
+      "name": "ImgBurn Viewer (Simulación)",
+      "executable": "C:\\Users\\Luks\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+      "cwd": "D:\\mil weas\\miniproyectos\\Imgburn_Viewer",
+      "process_name": "python.exe",
+      "args": [
+        "D:\\mil weas\\miniproyectos\\Imgburn_Viewer\\main.py",
+        "--mock"
+      ],
+      "url_hint": "http://{host}:8080",
+      "telemetry_url": "http://127.0.0.1:8080/api/status",
+      "hide_console": true,
+      "now_bar": {
+        "mode": "progress",
+        "title": "ImgBurn Viewer (Mock)",
+        "subtitle_running": "Simulando grabación (0% -> 100%)",
+        "subtitle_stopped": "Simulación detenida",
+        "accent": "#f59e0b"
+      }
     }
   }
 }

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Instala el entorno virtual, dependencias, configuración 100% local (HTTP+SSE),
     regla de Firewall en red privada y autoarranque silencioso en Windows para

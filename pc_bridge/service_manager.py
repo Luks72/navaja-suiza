@@ -47,6 +47,7 @@ class ServiceDefinition:
     process_name: str
     args: tuple[str, ...] = field(default_factory=tuple)
     url_hint: str = ""
+    telemetry_url: str = ""
     hide_console: bool = False
     now_bar: dict[str, Any] = field(default_factory=dict)
 
@@ -125,6 +126,7 @@ class ServiceManager:
                     args = ()
 
                 url_hint = str(entry.get("url_hint", "")).strip()
+                telemetry_url = str(entry.get("telemetry_url", "")).strip()
                 hide_console = bool(entry.get("hide_console", False))
                 now_bar_cfg = entry.get("now_bar", {})
                 if not isinstance(now_bar_cfg, dict):
@@ -138,6 +140,7 @@ class ServiceManager:
                     process_name=process_name,
                     args=args,
                     url_hint=url_hint,
+                    telemetry_url=telemetry_url,
                     hide_console=hide_console,
                     now_bar=now_bar_cfg,
                 )
@@ -184,8 +187,28 @@ class ServiceManager:
                     cmdline = proc.cmdline()
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     return False
-                first_arg = svc.args[0].lower()
-                return any(first_arg in part.lower() for part in cmdline[1:])
+                cmd_args = [part.strip() for part in cmdline[1:]]
+                cmd_args_lower = [part.lower() for part in cmd_args]
+                cmd_args_norm = [_norm_path(part) for part in cmd_args]
+
+                # 1. Verificar coincidencia del script principal (ruta absoluta o relativa en svc.cwd)
+                primary_arg = svc.args[0]
+                primary_norm = _norm_path(primary_arg)
+                primary_name = Path(primary_arg).name.lower()
+                script_matched = primary_norm in cmd_args_norm
+                if not script_matched and primary_name in cmd_args_lower:
+                    try:
+                        proc_cwd = _norm_path(proc.cwd())
+                        script_matched = proc_cwd == _norm_path(svc.cwd)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        script_matched = False
+                if not script_matched:
+                    return False
+
+                # 2. Verificar coincidencia exacta de flags adicionales (ej. --mock vs modo real)
+                expected_flags = {a.lower() for a in svc.args[1:] if a.startswith("-")}
+                actual_flags = {a for a in cmd_args_lower if a.startswith("-")}
+                return expected_flags == actual_flags
 
             if norm_proc_exe and norm_proc_exe == target_exe:
                 return True
@@ -293,14 +316,19 @@ class ServiceManager:
                 if svc.hide_console:
                     creationflags |= subprocess.CREATE_NO_WINDOW
 
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(cwd),
+                "shell": False,
+                "close_fds": True,
+                "creationflags": creationflags,
+            }
+            if svc.hide_console:
+                popen_kwargs["stdin"] = subprocess.DEVNULL
+                popen_kwargs["stdout"] = subprocess.DEVNULL
+                popen_kwargs["stderr"] = subprocess.DEVNULL
+
             try:
-                proc = subprocess.Popen(
-                    command,
-                    cwd=str(cwd),
-                    shell=False,
-                    close_fds=True,
-                    creationflags=creationflags,
-                )
+                proc = subprocess.Popen(command, **popen_kwargs)
             except OSError as exc:
                 msg = f"Error al iniciar '{svc.name}': {exc}"
                 logger.exception(msg)

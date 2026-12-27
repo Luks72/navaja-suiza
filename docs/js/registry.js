@@ -18,6 +18,7 @@ export const CATEGORIES = [
 
 export const RENDERERS = {
   serverLauncher: () => import("./tools/serverLauncher.js"),
+  imgburnViewer: () => import("./tools/imgburnViewer.js"),
   exampleTool: () => import("./tools/exampleTool.js"),
 };
 
@@ -32,6 +33,19 @@ export const TOOLS = [
     renderer: "serverLauncher",
     serviceId: "mi-cine-local",
     urlHint: "",
+  },
+  {
+    id: "imgburn-viewer",
+    name: "ImgBurn Viewer",
+    description: "Monitorea grabación de discos en vivo (con modo simulación --mock).",
+    category: "servers",
+    icon: "💿",
+    accent: "#38bdf8",
+    renderer: "imgburnViewer",
+    serviceId: "imgburn-viewer",
+    mockServiceId: "imgburn-viewer-mock",
+    serviceIds: ["imgburn-viewer", "imgburn-viewer-mock"],
+    urlHint: "http://{host}:8080",
   },
   {
     id: "pc-monitor",
