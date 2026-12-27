@@ -1,11 +1,7 @@
 {
-  "mqtt_host": "tu-cluster.ala.us-east-1.emqxsl.com",
-  "mqtt_port": 8883,
-  "mqtt_ws_port": 8084,
-  "mqtt_username": "tu-usuario-emqx",
-  "mqtt_password": "tu-password-emqx",
-  "topic_base": "navaja-suiza-cambia-este-valor-aleatorio",
+  "host": "0.0.0.0",
+  "port": 8765,
   "token": "cambia-este-token-secreto-largo",
   "enable_tray": true,
-  "keepalive_seconds": 45
+  "allowed_origins": ["*"]
 }

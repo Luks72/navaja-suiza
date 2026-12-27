@@ -146,7 +146,12 @@ export function render(container, context) {
     const localOverride = String(context.getToolLocalPref(urlPrefKey, "") || "").trim();
     const remoteHint = String(state.services?.[serviceId]?.url_hint || "").trim();
     const registryHint = String(tool.urlHint || "").trim();
-    return localOverride || remoteHint || registryHint || "";
+    const raw = localOverride || remoteHint || registryHint || "";
+    if (!raw) return "";
+    // Permite usar {host} en url_hint para que funcione igual en Wi-Fi local o VPN remota
+    const currentHost =
+      (typeof window !== "undefined" && window.location?.hostname) || "localhost";
+    return raw.replace(/\{host\}/gi, currentHost);
   }
 
   function buildNowBarPayload(state) {

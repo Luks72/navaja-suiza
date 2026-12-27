@@ -1,9 +1,9 @@
 # Navaja Suiza
 
-Sistema personal ultraliviano compuesto por:
+Sistema personal **100% local, sin cuentas ni servicios externos**, compuesto por:
 
-1. **Puente PC en Python para Windows (`pc_bridge/`)**: corre silenciosamente en segundo plano (`pythonw.exe`, bandeja del sistema), conectado por **MQTT sobre TLS (puerto 8883)** a tu despliegue gratuito de **EMQX Cloud Serverless**, con reconexión automática, **Last Will (LWT)** automático si el PC se apaga, y ejecución estrictamente limitada a `services.json`.
-2. **Interfaz web PWA estática (`docs/`)**: HTML5 + CSS3 + ES Modules sin pasos de compilación ni CDNs externos, lista para GitHub Pages (`/docs`), conectada por **MQTT sobre WebSockets seguros (WSS, puerto 8084)** y preparada para una futura micro-APK Android con **Samsung Now Bar**.
+1. **Puente local ultraliviano en Python para Windows (`pc_bridge/`)**: corre silenciosamente en segundo plano (`pythonw.exe`, bandeja del sistema), levanta un micro-servidor **HTTP + SSE** en tu red local (`puerto 8765`), sirve directamente la interfaz web de `docs/`, y controla únicamente ejecutables permitidos en `services.json`.
+2. **Interfaz web modular (`docs/`)**: HTML5 + CSS3 + ES Modules sin pasos de compilación ni CDNs externos, lista para abrirse en tu Wi-Fi local, preparada para agregar acceso desde otro Wi-Fi/4G más adelante (con **Tailscale** o **WireGuard** sin cambiar código) y lista para integrarse con una futura micro-APK Android para **Samsung Now Bar**.
 
 ---
 
@@ -14,14 +14,14 @@ Sistema personal ultraliviano compuesto por:
 ├── .gitignore
 ├── README.md
 ├── pc_bridge/
-│   ├── bridge.py                  # Motor MQTT TLS ultraliviano + LWT + icono en bandeja
+│   ├── bridge.py                  # Micro-servidor HTTP + SSE local + bandeja de Windows
 │   ├── service_manager.py         # Control seguro de procesos (lista blanca + psutil)
 │   ├── services.json              # Registro editable de programas/servidores permitidos
-│   ├── config.example.json        # Plantilla de configuración MQTT + token secreto
-│   ├── requirements.txt           # Dependencias mínimas (paho-mqtt, certifi, psutil, pystray, pillow)
-│   ├── install_windows.ps1        # Crea .venv, configura config.local.json y registra autoarranque
+│   ├── config.example.json        # Plantilla de configuración local (puerto + token secreto)
+│   ├── requirements.txt           # Dependencias mínimas (psutil, pystray, pillow)
+│   ├── install_windows.ps1        # Crea .venv, genera config.local.json, Firewall y autoarranque
 │   └── uninstall_autostart.ps1    # Quita el autoarranque y detiene el puente
-└── docs/                          # Raíz de GitHub Pages (sin build step)
+└── docs/                          # Interfaz web estática (servida por el puente local)
     ├── index.html
     ├── manifest.json
     ├── sw.js
@@ -30,7 +30,7 @@ Sistema personal ultraliviano compuesto por:
     │   └── styles.css
     └── js/
         ├── app.js                 # Router SPA (#/, #/tool/:id, #/settings) + estado reactivo
-        ├── mqttClient.js          # Cliente MQTT 3.1.1 sobre WSS en JS puro + HMAC + window.NavajaNative
+        ├── localClient.js         # Cliente HTTP + SSE local/remoto con failover + window.NavajaNative
         ├── registry.js            # Registro central de servidores y herramientas
         └── tools/
             ├── serverLauncher.js  # Vista genérica para cualquier servidor del PC
@@ -39,18 +39,18 @@ Sistema personal ultraliviano compuesto por:
 
 ---
 
-## Configuración rápida con EMQX Cloud Serverless (gratis para siempre, sin tarjeta)
+## Instalación rápida en Windows (100% local, cero cuentas)
 
-1. Crea una cuenta gratuita en [cloud.emqx.com](https://cloud.emqx.com/) y crea un despliegue **Serverless** (**Free**: 1 millón de minutos de sesión y 1 GB/mes gratis sin tarjeta).
-2. En **Overview**, copia la dirección **Address** (ej. `abc123.ala.us-east-1.emqxsl.com`).
-3. En **Access Control → Authentication**, crea un usuario y contraseña (ej. `navaja` / tu clave).
-4. En tu PC (PowerShell en la raíz del proyecto), ejecuta:
+1. Abre PowerShell en la raíz del proyecto (idealmente como Administrador la primera vez para crear la regla de Firewall en red Privada):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\pc_bridge\install_windows.ps1 -MqttHost "TU_ADDRESS.emqxsl.com" -MqttUsername "TU_USUARIO" -MqttPassword "TU_CLAVE"
+powershell -ExecutionPolicy Bypass -File .\pc_bridge\install_windows.ps1
 ```
 
-5. Abre la web en tu celular (`#/settings`) e importa el JSON de `pc_bridge\config.local.json` (o ingresa los campos manualmente).
+2. El instalador te mostrará:
+   - Tu URL local (ej. `http://192.168.1.6:8765`).
+   - Tu `token` secreto (guardado únicamente en `pc_bridge/config.local.json`).
+3. En tu celular (conectado al mismo Wi-Fi), abre esa URL, entra a **⚙ Ajustes (`#/settings`)**, pega el **`token`** y pulsa **Guardar y conectar**.
 
 Para quitar el autoarranque más adelante:
 
@@ -60,12 +60,23 @@ powershell -ExecutionPolicy Bypass -File .\pc_bridge\uninstall_autostart.ps1
 
 ---
 
-## Seguridad y canales
+## Cómo agregar acceso desde otro Wi-Fi o 4G/5G más adelante (sin cambiar código)
 
-- **Capa 1 (Transporte):** Conexión TLS cifrada con usuario/contraseña privados en tu despliegue de EMQX Cloud Serverless (MQTTS `:8883` desde el PC, WSS `:8084/mqtt` desde el navegador).
-- **Capa 2 (Aplicación):**
-  - **Comandos (Web → PC)**: `<topic_base>/cmd`. Cada mensaje incluye `token`, validado en tiempo constante con `hmac.compare_digest`. Nunca se ejecutan comandos arbitrarios ni `shell=True`.
-  - **Estados y telemetría (PC → Web / Now Bar)**: `<topic_base>/status` (retenido + Last Will). Incluye firma `auth = HMAC-SHA256(token, "<event>:<timestamp>")` sin exponer el token en el canal de estado.
+Cuando quieras controlar el PC fuera de casa, el puente sigue siendo exactamente el mismo servidor local. Solo agregas una VPN privada entre tu PC y tu celular:
+
+- **Opción 1: WireGuard en tu router** (cero cuentas externas) → te conectas por VPN desde el celular y entras a la misma IP local `http://192.168.1.6:8765`.
+- **Opción 2: Tailscale** (sin abrir puertos en el router):
+  - Instalas Tailscale en tu PC y en tu celular.
+  - Puedes entrar por `http://<ip-tailscale>:8765`, o ejecutar `tailscale serve --bg 8765` para obtener una URL **HTTPS automática** (`https://<tu-pc>.<tu-tailnet>.ts.net`) que permite instalar la web como PWA y en el Panel Edge.
+  - En **`#/settings`**, puedes guardar esa URL en el campo opcional **URL remota alternativa (`remote_url`)** para que la app cambie automáticamente entre tu Wi-Fi local y la conexión remota.
+
+---
+
+## Seguridad
+
+- Todas las rutas `/api/status`, `/api/events` (SSE) y `/api/command` validan `token` en tiempo constante (`hmac.compare_digest`).
+- El puente **nunca** usa `shell=True` ni ejecuta strings recibidos por red; solo controla IDs definidos en `pc_bridge/services.json`.
+- `.gitignore` garantiza que `pc_bridge/config.local.json`, `pc_bridge/.venv/` y `pc_bridge/logs/` nunca se suban a GitHub.
 
 ---
 
@@ -78,9 +89,10 @@ powershell -ExecutionPolicy Bypass -File .\pc_bridge\uninstall_autostart.ps1
   "name": "Mi Música Local",
   "executable": "D:\\ruta\\MiMusica.exe",
   "process_name": "MiMusica.exe",
-  "url_hint": "http://192.168.1.50:8090"
+  "url_hint": "http://{host}:8090"
 }
 ```
+*(Tip: usar `{host}` en `url_hint` reemplaza automáticamente por la IP local en tu casa o tu host VPN cuando estés fuera).*
 
 2. Agrega el objeto en `TOOLS` dentro de `docs/js/registry.js`:
 

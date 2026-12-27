@@ -1,11 +1,12 @@
 /**
  * Navaja Suiza — Router SPA por hash (#/, #/tool/:id, #/settings),
- * tienda de estado reactiva y conexión MQTT sobre WebSockets (WSS).
+ * tienda de estado reactiva y cliente 100% local (HTTP + SSE) preparado para VPN remota.
  */
 
 import {
-  MqttClient,
+  LocalBridgeClient,
   clearConfig,
+  detectDefaultServerUrl,
   exportConfigJson,
   importConfigJson,
   isConfigured,
@@ -13,11 +14,10 @@ import {
   loadConfig,
   saveConfig,
   sendToNowBar,
-} from "./mqttClient.js";
+} from "./localClient.js";
 import { CATEGORIES, TOOLS, getToolById, loadToolModule } from "./registry.js";
 
 const TOOL_PREFS_KEY = "navaja_suiza_tool_prefs_v1";
-const PING_TIMEOUT_MS = 7000;
 
 /* ==========================================================================
    Utilidades DOM y preferencias locales por herramienta
@@ -51,7 +51,7 @@ function setToolLocalPref(key, value) {
   localStorage.setItem(TOOL_PREFS_KEY, JSON.stringify(prefs));
 }
 
-function showToast(message, type = "info", durationMs = 3800) {
+function showToast(message, type = "info", durationMs = 3600) {
   const root = document.getElementById("toast-root");
   if (!root) return;
   const el = document.createElement("div");
@@ -71,13 +71,13 @@ function showToast(message, type = "info", durationMs = 3800) {
    ========================================================================== */
 
 const listeners = new Set();
-const pendingPingMap = new Map();
-let pingTimeoutTimer = null;
+const toastedRequestIds = new Set();
 let currentCleanup = null;
 
 const state = {
   configured: isConfigured(),
-  sseState: "idle", // Mantiene el nombre de propiedad por compatibilidad con tools/
+  sseState: "idle",
+  activeServerUrl: "",
   pcOnline: false,
   pcChecking: false,
   lastTimestamp: null,
@@ -126,17 +126,19 @@ function setPendingAction(key, isPending) {
 }
 
 /* ==========================================================================
-   Cliente MQTT WSS y comandos del puente PC
+   Cliente HTTP + SSE local y comandos del puente PC
    ========================================================================== */
 
-const client = new MqttClient({
-  onConnectionChange(connState) {
+const client = new LocalBridgeClient({
+  onConnectionChange(connState, activeUrl) {
     state.sseState = connState;
+    if (activeUrl) {
+      state.activeServerUrl = activeUrl;
+    }
     if (connState === "open") {
       state.lastError = "";
-      // Al conectar al broker MQTT, lanzamos un ping real para medir latencia y confirmar PC vivo
-      triggerPing({ silent: true });
-    } else if (connState === "auth_error" || connState === "error") {
+      state.pcChecking = false;
+    } else if (connState === "auth_error" || connState === "reconnecting" || connState === "error") {
       state.pcChecking = false;
       state.pcOnline = false;
     }
@@ -150,18 +152,8 @@ const client = new MqttClient({
   },
 
   onStatusMessage(payload, meta = {}) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const payloadTs = Number(payload.timestamp || 0);
-    const isFresh = !meta.retained && payloadTs > 0 && Math.abs(nowSec - payloadTs) <= 30;
-    const reqId = payload.request_id || null;
-    const matchedRequest = reqId && pendingPingMap.has(reqId);
-
-    if (matchedRequest) {
-      const sentAt = pendingPingMap.get(reqId);
-      pendingPingMap.delete(reqId);
-      state.lastPingMs = Math.max(1, Math.round(performance.now() - sentAt));
-      clearTimeout(pingTimeoutTimer);
-      state.pcChecking = false;
+    if (meta.latencyMs) {
+      state.lastPingMs = meta.latencyMs;
     }
 
     if (payload.services && typeof payload.services === "object") {
@@ -176,32 +168,35 @@ const client = new MqttClient({
     if (payload.now_bar && typeof payload.now_bar === "object") {
       state.nowBar = payload.now_bar;
     }
-    if (payloadTs) {
-      state.lastTimestamp = payloadTs;
+    if (payload.timestamp) {
+      state.lastTimestamp = Number(payload.timestamp);
     }
-
     if (payload.target_service) {
       delete state.pendingActions[`service:${payload.target_service}`];
     }
 
-    // Si es LWT o cierre limpio (pc_online: false), actualizamos inmediatamente
-    if (payload.pc_online === false) {
-      state.pcOnline = false;
-      state.pcChecking = false;
-      clearTimeout(pingTimeoutTimer);
-    } else if (matchedRequest || isFresh) {
-      state.pcOnline = Boolean(payload.pc_online);
-      state.pcChecking = false;
-      clearTimeout(pingTimeoutTimer);
+    state.pcOnline = Boolean(payload.pc_online);
+    state.pcChecking = false;
+    if (state.pcOnline) {
+      state.lastError = "";
     }
 
     if (payload.message) {
       state.lastMessage = String(payload.message);
-      if (matchedRequest || (isFresh && payload.action !== "bridge_online")) {
-        const toastType = payload.ok === false ? "error" : "success";
-        if (payload.action && payload.action !== "ping" && payload.action !== "status_all") {
-          showToast(state.lastMessage, toastType);
+      const reqId = payload.request_id || "";
+      const alreadyToasted = reqId && toastedRequestIds.has(reqId);
+      if (
+        !alreadyToasted &&
+        payload.action &&
+        !["ping", "status_all", "sse_connected"].includes(payload.action)
+      ) {
+        if (reqId) {
+          if (toastedRequestIds.size > 60) {
+            toastedRequestIds.clear();
+          }
+          toastedRequestIds.add(reqId);
         }
+        showToast(state.lastMessage, payload.ok === false ? "error" : "success");
       }
     }
 
@@ -217,25 +212,13 @@ const client = new MqttClient({
 
     notifyListeners();
   },
-
-  onRejectedMessage(reason) {
-    console.warn("[Navaja Suiza]", reason);
-  },
 });
 
 async function triggerPing({ silent = false } = {}) {
   if (!isConfigured()) {
     if (!silent) {
-      showToast("Configura el broker MQTT, topic_base y token primero en Ajustes.", "warning");
+      showToast("Pega tu token en Ajustes para conectar con el PC.", "warning");
       window.location.hash = "#/settings";
-    }
-    return;
-  }
-
-  if (!client.isReady) {
-    if (!silent) {
-      showToast("Conectando al broker MQTT...", "info");
-      client.connect();
     }
     return;
   }
@@ -246,30 +229,21 @@ async function triggerPing({ silent = false } = {}) {
   const btnRefresh = document.getElementById("btn-refresh");
   btnRefresh?.classList.add("is-spinning");
 
-  clearTimeout(pingTimeoutTimer);
-  pingTimeoutTimer = window.setTimeout(() => {
-    if (state.pcChecking) {
-      state.pcChecking = false;
-      state.pcOnline = false;
-      notifyListeners();
-      if (!silent) {
-        showToast("El PC no respondió al ping (¿puente apagado o PC suspendido?).", "warning");
-      }
-    }
-  }, PING_TIMEOUT_MS);
-
   try {
-    const { requestId, sentAt } = await client.ping();
-    pendingPingMap.set(requestId, sentAt);
+    await client.ping();
+    if (client.state !== "open") {
+      client.connect();
+    }
   } catch (err) {
-    clearTimeout(pingTimeoutTimer);
     state.pcChecking = false;
+    state.pcOnline = false;
+    state.lastError = err.message || "Sin respuesta del PC.";
     notifyListeners();
     if (!silent) {
-      showToast(err.message || "Error al enviar ping.", "error");
+      showToast(state.lastError, "error");
     }
   } finally {
-    window.setTimeout(() => btnRefresh?.classList.remove("is-spinning"), 550);
+    window.setTimeout(() => btnRefresh?.classList.remove("is-spinning"), 450);
   }
 }
 
@@ -280,28 +254,21 @@ const commands = {
   async startService(serviceId) {
     setPendingAction(`service:${serviceId}`, true);
     try {
-      const { requestId, sentAt } = await client.startService(serviceId);
-      pendingPingMap.set(requestId, sentAt);
-      window.setTimeout(() => setPendingAction(`service:${serviceId}`, false), 8000);
-    } catch (err) {
+      await client.startService(serviceId);
+    } finally {
       setPendingAction(`service:${serviceId}`, false);
-      throw err;
     }
   },
   async stopService(serviceId) {
     setPendingAction(`service:${serviceId}`, true);
     try {
-      const { requestId, sentAt } = await client.stopService(serviceId);
-      pendingPingMap.set(requestId, sentAt);
-      window.setTimeout(() => setPendingAction(`service:${serviceId}`, false), 9000);
-    } catch (err) {
+      await client.stopService(serviceId);
+    } finally {
       setPendingAction(`service:${serviceId}`, false);
-      throw err;
     }
   },
   async reloadServices() {
-    const { requestId, sentAt } = await client.reloadServices();
-    pendingPingMap.set(requestId, sentAt);
+    await client.reloadServices();
   },
 };
 
@@ -326,13 +293,13 @@ function updateTopBar(snapshot) {
 
   if (snapshot.sseState === "auth_error") {
     pill.className = "status-pill status-pill--offline";
-    label.textContent = "Error clave";
+    label.textContent = "Token inválido";
     return;
   }
 
-  if (snapshot.sseState === "connecting" || snapshot.sseState === "reconnecting" || snapshot.pcChecking) {
+  if (snapshot.pcChecking || snapshot.sseState === "connecting") {
     pill.className = "status-pill status-pill--checking";
-    label.textContent = snapshot.pcChecking ? "Consultando..." : "Conectando...";
+    label.textContent = "Conectando...";
     return;
   }
 
@@ -356,8 +323,8 @@ function renderHomeView(appEl) {
       : `
         <div class="banner">
           <div class="banner-text">
-            <strong>Configura tu conexión MQTT (EMQX Cloud Serverless)</strong>
-            Pega tus credenciales o importa tu <code>config.local.json</code> (solo se guardan en este navegador).
+            <strong>Activa el acceso a tu PC</strong>
+            Solo necesitas pegar el <code>token</code> de <code>pc_bridge/config.local.json</code> (se guarda únicamente en este navegador).
           </div>
           <a href="#/settings" class="btn btn--sm btn--primary">Ajustes</a>
         </div>
@@ -377,10 +344,10 @@ function renderHomeView(appEl) {
           </div>
           <span>${
             snapshot.pcOnline
-              ? "Puente activo"
+              ? "Conexión local activa"
               : snapshot.pcChecking || snapshot.sseState === "connecting"
               ? "Conectando..."
-              : snapshot.lastError || "Sin respuesta del PC"
+              : snapshot.lastError || "PC desconectado"
           }</span>
         </div>
       `
@@ -514,81 +481,19 @@ async function renderToolView(appEl, toolId) {
 
 function renderSettingsView(appEl) {
   const cfg = loadConfig();
+  const detectedOrigin = detectDefaultServerUrl();
 
   appEl.innerHTML = `
     <div class="page-header">
       <a href="#/" class="back-btn">← Volver</a>
       <div class="page-title-wrap">
         <h1 class="page-title">Configuración</h1>
-        <p class="page-subtitle">Guardado únicamente en localStorage de este navegador.</p>
+        <p class="page-subtitle">100% local, sin cuentas externas. Guardado solo en este navegador.</p>
       </div>
     </div>
 
     <form id="settings-form" class="panel">
-      <h2 class="panel-title">Broker MQTT (EMQX Cloud WSS)</h2>
-
-      <div class="field">
-        <label class="field-label" for="cfg-host">Dirección del broker (<code>mqtt_host</code>)</label>
-        <input
-          id="cfg-host"
-          type="text"
-          class="input input--mono"
-          placeholder="abc123.ala.us-east-1.emqxsl.com"
-          value="${escapeHtml(cfg.mqttHost)}"
-          autocomplete="off"
-          spellcheck="false"
-          required
-        />
-      </div>
-
-      <div class="field">
-        <label class="field-label" for="cfg-user">Usuario MQTT (<code>mqtt_username</code>)</label>
-        <input
-          id="cfg-user"
-          type="text"
-          class="input input--mono"
-          placeholder="navaja"
-          value="${escapeHtml(cfg.mqttUsername)}"
-          autocomplete="off"
-          spellcheck="false"
-          required
-        />
-      </div>
-
-      <div class="field">
-        <label class="field-label" for="cfg-pass">Contraseña MQTT (<code>mqtt_password</code>)</label>
-        <div class="input-row">
-          <input
-            id="cfg-pass"
-            type="password"
-            class="input input--mono"
-            placeholder="Contraseña creada en Access Control"
-            value="${escapeHtml(cfg.mqttPassword)}"
-            autocomplete="off"
-            spellcheck="false"
-            required
-          />
-          <button id="btn-toggle-pass" type="button" class="btn btn--sm">Ver</button>
-        </div>
-      </div>
-
-      <div class="divider"></div>
-      <h2 class="panel-title">Seguridad Navaja Suiza</h2>
-
-      <div class="field">
-        <label class="field-label" for="cfg-topic">Topic base (<code>topic_base</code>)</label>
-        <input
-          id="cfg-topic"
-          type="text"
-          class="input input--mono"
-          placeholder="navaja-suiza-a1b2c3d4e5f6"
-          value="${escapeHtml(cfg.topicBase)}"
-          autocomplete="off"
-          spellcheck="false"
-          required
-        />
-        <div id="cfg-channels-preview" class="field-hint"></div>
-      </div>
+      <h2 class="panel-title">Conexión con tu PC</h2>
 
       <div class="field">
         <label class="field-label" for="cfg-token">Token secreto (<code>token</code>)</label>
@@ -597,7 +502,7 @@ function renderSettingsView(appEl) {
             id="cfg-token"
             type="password"
             class="input input--mono"
-            placeholder="Pega el token de config.local.json"
+            placeholder="Pega el token de pc_bridge/config.local.json"
             value="${escapeHtml(cfg.token)}"
             autocomplete="off"
             spellcheck="false"
@@ -607,18 +512,46 @@ function renderSettingsView(appEl) {
         </div>
       </div>
 
-      <details>
-        <summary>Opciones avanzadas (puerto WSS y Now Bar)</summary>
-        <div class="field" style="margin-top:12px;">
-          <label class="field-label" for="cfg-ws-port">Puerto WebSocket TLS (<code>mqtt_ws_port</code>)</label>
+      <div class="field">
+        <label class="field-label" for="cfg-server-url">URL local del PC (<code>server_url</code>)</label>
+        <div class="input-row">
           <input
-            id="cfg-ws-port"
-            type="number"
+            id="cfg-server-url"
+            type="url"
             class="input input--mono"
-            value="${escapeHtml(cfg.mqttWsPort)}"
-            placeholder="8084"
+            placeholder="http://192.168.1.6:8765"
+            value="${escapeHtml(cfg.serverUrl)}"
+            autocomplete="off"
+            spellcheck="false"
+            required
           />
-          <div class="field-hint">EMQX Cloud Serverless usa <code>8084</code>.</div>
+          ${
+            detectedOrigin
+              ? `<button id="btn-use-origin" type="button" class="btn btn--sm">Actual</button>`
+              : ""
+          }
+        </div>
+        <div class="field-hint">
+          Se completa automáticamente al abrir desde tu Wi-Fi local (ej. <code>http://192.168.1.6:8765</code>).
+        </div>
+      </div>
+
+      <details>
+        <summary>Conexión futura desde otro Wi-Fi / 4G y Now Bar (opcional)</summary>
+        <div class="field" style="margin-top:12px;">
+          <label class="field-label" for="cfg-remote-url">URL remota alternativa (Tailscale / WireGuard)</label>
+          <input
+            id="cfg-remote-url"
+            type="url"
+            class="input input--mono"
+            placeholder="https://mi-pc.tailxxxx.ts.net o http://100.x.y.z:8765"
+            value="${escapeHtml(cfg.remoteUrl)}"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div class="field-hint">
+            Si no encuentra tu PC en el Wi-Fi local, la app probará automáticamente esta URL remota.
+          </div>
         </div>
         <div class="toggle-row" style="margin-top:12px;">
           <div>
@@ -643,7 +576,7 @@ function renderSettingsView(appEl) {
     <section class="panel">
       <h2 class="panel-title">Exportar / Importar configuración (JSON)</h2>
       <p class="field-hint" style="margin-top:0; margin-bottom:12px;">
-        Forma más rápida: copia todo el texto de <code>pc_bridge/config.local.json</code>, pégalo abajo y pulsa <strong>Importar JSON pegado</strong>.
+        Puedes importar un respaldo JSON o pegar directamente el contenido de <code>pc_bridge/config.local.json</code>.
       </p>
 
       <div class="actions-inline" style="margin-bottom:12px;">
@@ -656,11 +589,11 @@ function renderSettingsView(appEl) {
       </div>
 
       <div class="field">
-        <label class="field-label" for="cfg-import-text">Pega aquí tu JSON de configuración:</label>
+        <label class="field-label" for="cfg-import-text">O pega aquí tu JSON de configuración:</label>
         <textarea
           id="cfg-import-text"
           class="textarea textarea--mono"
-          placeholder='{"mqtt_host": "...", "mqtt_username": "...", "mqtt_password": "...", "topic_base": "...", "token": "..."}'
+          placeholder='{"token": "...", "server_url": "http://192.168.1.6:8765"}'
         ></textarea>
       </div>
       <button id="btn-import-paste" type="button" class="btn btn--sm">Importar JSON pegado</button>
@@ -673,16 +606,12 @@ function renderSettingsView(appEl) {
   `;
 
   const form = appEl.querySelector("#settings-form");
-  const hostInput = appEl.querySelector("#cfg-host");
-  const userInput = appEl.querySelector("#cfg-user");
-  const passInput = appEl.querySelector("#cfg-pass");
-  const topicInput = appEl.querySelector("#cfg-topic");
   const tokenInput = appEl.querySelector("#cfg-token");
-  const wsPortInput = appEl.querySelector("#cfg-ws-port");
+  const serverUrlInput = appEl.querySelector("#cfg-server-url");
+  const remoteUrlInput = appEl.querySelector("#cfg-remote-url");
   const nowBarAutoInput = appEl.querySelector("#cfg-nowbar-auto");
-  const channelsPreview = appEl.querySelector("#cfg-channels-preview");
-  const togglePassBtn = appEl.querySelector("#btn-toggle-pass");
   const toggleTokenBtn = appEl.querySelector("#btn-toggle-token");
+  const useOriginBtn = appEl.querySelector("#btn-use-origin");
   const clearBtn = appEl.querySelector("#btn-clear-cfg");
   const exportDownloadBtn = appEl.querySelector("#btn-export-download");
   const exportCopyBtn = appEl.querySelector("#btn-export-copy");
@@ -691,39 +620,32 @@ function renderSettingsView(appEl) {
   const importPasteBtn = appEl.querySelector("#btn-import-paste");
   const diagEl = appEl.querySelector("#cfg-diag");
 
-  function refreshChannelsPreview() {
-    const t = topicInput.value.trim().replace(/^\/+|\/+$/g, "");
-    if (!t) {
-      channelsPreview.textContent = "Canales MQTT: <topic_base>/cmd y <topic_base>/status";
-      return;
-    }
-    channelsPreview.innerHTML = `Comandos: <code>${escapeHtml(t)}/cmd</code> · Estados: <code>${escapeHtml(t)}/status</code>`;
-  }
-
   function updateDiag(snapshot) {
     diagEl.innerHTML = `
-      <span class="mono-tag">MQTT WSS: ${escapeHtml(snapshot.sseState)}</span>
+      <span class="mono-tag">SSE Local: ${escapeHtml(snapshot.sseState)}</span>
       <span class="mono-tag">PC: ${snapshot.pcOnline ? "Online" : "Offline"}</span>
+      ${
+        snapshot.activeServerUrl
+          ? `<span class="mono-tag">${escapeHtml(snapshot.activeServerUrl)}</span>`
+          : ""
+      }
       <span class="mono-tag">Now Bar Nativo: ${isNativeNowBarAvailable() ? "Sí" : "No (navegador)"}</span>
       ${snapshot.lastError ? `<span class="mono-tag" style="color:#fecaca;">${escapeHtml(snapshot.lastError)}</span>` : ""}
     `;
   }
 
-  refreshChannelsPreview();
   updateDiag(getState());
-
-  topicInput.addEventListener("input", refreshChannelsPreview);
-
-  togglePassBtn.addEventListener("click", () => {
-    const showing = passInput.type === "text";
-    passInput.type = showing ? "password" : "text";
-    togglePassBtn.textContent = showing ? "Ver" : "Ocultar";
-  });
 
   toggleTokenBtn.addEventListener("click", () => {
     const showing = tokenInput.type === "text";
     tokenInput.type = showing ? "password" : "text";
     toggleTokenBtn.textContent = showing ? "Ver" : "Ocultar";
+  });
+
+  useOriginBtn?.addEventListener("click", () => {
+    if (detectedOrigin) {
+      serverUrlInput.value = detectedOrigin;
+    }
   });
 
   function applyConfigAndReconnect(savedCfg, toastMsg) {
@@ -734,14 +656,10 @@ function renderSettingsView(appEl) {
     state.lastPingMs = null;
     state.lastError = "";
 
-    hostInput.value = savedCfg.mqttHost;
-    userInput.value = savedCfg.mqttUsername;
-    passInput.value = savedCfg.mqttPassword;
-    topicInput.value = savedCfg.topicBase;
     tokenInput.value = savedCfg.token;
-    wsPortInput.value = savedCfg.mqttWsPort;
+    serverUrlInput.value = savedCfg.serverUrl;
+    remoteUrlInput.value = savedCfg.remoteUrl;
     nowBarAutoInput.checked = savedCfg.nowBarAutoSync;
-    refreshChannelsPreview();
 
     if (state.configured) {
       client.connect();
@@ -755,15 +673,12 @@ function renderSettingsView(appEl) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const saved = saveConfig({
-      mqttHost: hostInput.value,
-      mqttWsPort: wsPortInput.value,
-      mqttUsername: userInput.value,
-      mqttPassword: passInput.value,
-      topicBase: topicInput.value,
       token: tokenInput.value,
+      serverUrl: serverUrlInput.value,
+      remoteUrl: remoteUrlInput.value,
       nowBarAutoSync: nowBarAutoInput.checked,
     });
-    applyConfigAndReconnect(saved, "Configuración guardada. Conectando al broker MQTT...");
+    applyConfigAndReconnect(saved, "Configuración guardada. Conectando con tu PC...");
   });
 
   clearBtn.addEventListener("click", () => {

@@ -1,4 +1,4 @@
-const CACHE_NAME = "navaja-suiza-shell-v3";
+const CACHE_NAME = "navaja-suiza-shell-v4";
 
 const SHELL_ASSETS = [
   "./",
@@ -6,7 +6,7 @@ const SHELL_ASSETS = [
   "./manifest.json",
   "./css/styles.css",
   "./js/app.js",
-  "./js/mqttClient.js",
+  "./js/localClient.js",
   "./js/registry.js",
   "./js/tools/serverLauncher.js",
   "./js/tools/exampleTool.js",
@@ -44,7 +44,9 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
+  // Nunca interceptar llamadas de otros orígenes ni endpoints /api/ (especialmente SSE /api/events)
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/")) return;
 
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {

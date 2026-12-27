@@ -1,19 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    Instala el entorno virtual, dependencias, configuración local MQTT (HiveMQ Cloud)
-    y autoarranque silencioso en Windows para el puente PC de Navaja Suiza.
+    Instala el entorno virtual, dependencias, configuración 100% local (HTTP+SSE),
+    regla de Firewall en red privada y autoarranque silencioso en Windows para
+    Navaja Suiza PC Bridge.
 
-.PARAMETER MqttHost
-    (Opcional) Dirección del broker MQTT (ej. abc123.ala.us-east-1.emqxsl.com).
-
-.PARAMETER MqttUsername
-    (Opcional) Usuario creado en Access Control / Authentication del broker.
-
-.PARAMETER MqttPassword
-    (Opcional) Contraseña del usuario MQTT.
-
-.PARAMETER MqttWsPort
-    (Opcional) Puerto WebSocket TLS (8084 en EMQX Cloud Serverless, 8884 en HiveMQ).
+.PARAMETER Port
+    Puerto TCP local en el que escuchará el puente (por defecto 8765).
 
 .PARAMETER NoStart
     Configura todo pero no lanza el puente automáticamente al finalizar.
@@ -23,10 +15,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$MqttHost = "",
-    [string]$MqttUsername = "",
-    [string]$MqttPassword = "",
-    [int]$MqttWsPort = 0,
+    [int]$Port = 0,
     [switch]$NoStart,
     [switch]$SkipAutostart
 )
@@ -38,7 +27,6 @@ $VenvDir = Join-Path $BridgeDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $VenvPythonw = Join-Path $VenvDir "Scripts\pythonw.exe"
 $RequirementsPath = Join-Path $BridgeDir "requirements.txt"
-$ConfigExamplePath = Join-Path $BridgeDir "config.example.json"
 $ConfigLocalPath = Join-Path $BridgeDir "config.local.json"
 $BridgeScript = Join-Path $BridgeDir "bridge.py"
 $StartupDir = [Environment]::GetFolderPath("Startup")
@@ -55,13 +43,6 @@ function Get-RandomHex {
         $rng.Dispose()
     }
     return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
-}
-
-function Normalize-MqttHost {
-    param([string]$RawHost)
-    $h = ($RawHost -replace "^[a-zA-Z][a-zA-Z0-9+.-]*://", "").Trim()
-    $h = ($h.Split("/")[0]).Split(":")[0]
-    return $h.Trim()
 }
 
 function Find-PythonCommand {
@@ -115,15 +96,38 @@ function Stop-RunningBridge {
     }
 }
 
+function Get-PrimaryLanIp {
+    try {
+        $ip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.InterfaceAlias -notmatch "Loopback|vEthernet|WSL|VirtualBox|VMware|Tailscale" -and
+                $_.IPAddress -notlike "169.254.*" -and
+                $_.IPAddress -ne "127.0.0.1"
+            } |
+            Sort-Object -Property InterfaceMetric |
+            Select-Object -First 1 -ExpandProperty IPAddress
+        if ($ip) { return $ip }
+    }
+    catch {
+    }
+    return "127.0.0.1"
+}
+
+function Test-IsAdmin {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "  Navaja Suiza - Instalador de Puente PC      " -ForegroundColor Cyan
+Write-Host "  Navaja Suiza - Instalador Local (HTTP+SSE)  " -ForegroundColor Cyan
 Write-Host "==============================================" -ForegroundColor Cyan
 
 # 1. Crear entorno virtual (.venv) si no existe
 if (-not (Test-Path $VenvPython)) {
     $pyInfo = Find-PythonCommand
-    Write-Host "[1/4] Creando entorno virtual con Python $($pyInfo.Version)..." -ForegroundColor Yellow
+    Write-Host "[1/5] Creando entorno virtual con Python $($pyInfo.Version)..." -ForegroundColor Yellow
     $venvArgs = $pyInfo.Prefix + @("-m", "venv", $VenvDir)
     & $pyInfo.Exe @venvArgs
     if ($LASTEXITCODE -ne 0) {
@@ -131,79 +135,80 @@ if (-not (Test-Path $VenvPython)) {
     }
 }
 else {
-    Write-Host "[1/4] Entorno virtual existente detectado en .venv" -ForegroundColor Green
+    Write-Host "[1/5] Entorno virtual existente detectado en .venv" -ForegroundColor Green
 }
 
-# 2. Instalar dependencias mínimas
-Write-Host "[2/4] Instalando dependencias desde requirements.txt..." -ForegroundColor Yellow
+# 2. Instalar dependencias mínimas (psutil, pystray, pillow)
+Write-Host "[2/5] Instalando dependencias mínimas desde requirements.txt..." -ForegroundColor Yellow
 & $VenvPython -m pip install --disable-pip-version-check -r $RequirementsPath
 if ($LASTEXITCODE -ne 0) {
     throw "Error al instalar dependencias de requirements.txt."
 }
 
-# 3. Crear o migrar config.local.json conservando topic_base y token
-$exampleCfg = Get-Content -Path $ConfigExamplePath -Raw -Encoding UTF8 | ConvertFrom-Json
+# 3. Crear o migrar config.local.json conservando el token existente
+$activePort = if ($Port -ge 1024 -and $Port -le 65535) { $Port } else { 8765 }
 $needsSave = $false
 
 if (-not (Test-Path $ConfigLocalPath)) {
-    Write-Host "[3/4] Generando config.local.json con topic_base y token seguros..." -ForegroundColor Yellow
+    Write-Host "[3/5] Generando config.local.json con token aleatorio seguro..." -ForegroundColor Yellow
     $cfg = [ordered]@{
-        mqtt_host         = $exampleCfg.mqtt_host
-        mqtt_port         = 8883
-        mqtt_ws_port      = 8084
-        mqtt_username     = $exampleCfg.mqtt_username
-        mqtt_password     = $exampleCfg.mqtt_password
-        topic_base        = "navaja-suiza-" + (Get-RandomHex -NumBytes 8)
-        token             = Get-RandomHex -NumBytes 24
-        enable_tray       = $true
-        keepalive_seconds = 45
+        host            = "0.0.0.0"
+        port            = $activePort
+        token           = Get-RandomHex -NumBytes 24
+        enable_tray     = $true
+        allowed_origins = @("*")
     }
     $needsSave = $true
 }
 else {
-    Write-Host "[3/4] Revisando config.local.json existente..." -ForegroundColor Green
+    Write-Host "[3/5] Revisando config.local.json existente..." -ForegroundColor Green
     $existing = Get-Content -Path $ConfigLocalPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $cfg = [ordered]@{
-        mqtt_host         = if ($existing.PSObject.Properties["mqtt_host"] -and $existing.mqtt_host) { [string]$existing.mqtt_host } else { [string]$exampleCfg.mqtt_host }
-        mqtt_port         = if ($existing.PSObject.Properties["mqtt_port"] -and $existing.mqtt_port) { [int]$existing.mqtt_port } else { 8883 }
-        mqtt_ws_port      = if ($existing.PSObject.Properties["mqtt_ws_port"] -and $existing.mqtt_ws_port) { [int]$existing.mqtt_ws_port } else { 8084 }
-        mqtt_username     = if ($existing.PSObject.Properties["mqtt_username"] -and $existing.mqtt_username) { [string]$existing.mqtt_username } else { [string]$exampleCfg.mqtt_username }
-        mqtt_password     = if ($existing.PSObject.Properties["mqtt_password"] -and $existing.mqtt_password) { [string]$existing.mqtt_password } else { [string]$exampleCfg.mqtt_password }
-        topic_base        = if ($existing.PSObject.Properties["topic_base"] -and $existing.topic_base) { [string]$existing.topic_base } else { "navaja-suiza-" + (Get-RandomHex -NumBytes 8) }
-        token             = if ($existing.PSObject.Properties["token"] -and $existing.token) { [string]$existing.token } else { Get-RandomHex -NumBytes 24 }
-        enable_tray       = if ($existing.PSObject.Properties["enable_tray"]) { [bool]$existing.enable_tray } else { $true }
-        keepalive_seconds = if ($existing.PSObject.Properties["keepalive_seconds"] -and $existing.keepalive_seconds) { [int]$existing.keepalive_seconds } else { 45 }
+    $resolvedPort = if ($Port -ge 1024 -and $Port -le 65535) {
+        $Port
     }
-    if (-not $existing.PSObject.Properties["mqtt_host"]) {
-        Write-Host "      Migrando config.local.json al formato MQTT (se conservaron tu topic_base y token)." -ForegroundColor Yellow
+    elseif ($existing.PSObject.Properties["port"] -and $existing.port) {
+        [int]$existing.port
+    }
+    else {
+        8765
+    }
+    $resolvedHost = if ($existing.PSObject.Properties["host"] -and $existing.host) {
+        [string]$existing.host
+    }
+    else {
+        "0.0.0.0"
+    }
+    $resolvedToken = if ($existing.PSObject.Properties["token"] -and $existing.token) {
+        [string]$existing.token
+    }
+    else {
+        Get-RandomHex -NumBytes 24
+    }
+    $resolvedTray = if ($existing.PSObject.Properties["enable_tray"]) {
+        [bool]$existing.enable_tray
+    }
+    else {
+        $true
+    }
+    $resolvedOrigins = if ($existing.PSObject.Properties["allowed_origins"] -and $existing.allowed_origins) {
+        @($existing.allowed_origins)
+    }
+    else {
+        @("*")
+    }
+
+    $cfg = [ordered]@{
+        host            = $resolvedHost
+        port            = $resolvedPort
+        token           = $resolvedToken
+        enable_tray     = $resolvedTray
+        allowed_origins = $resolvedOrigins
+    }
+
+    if (-not $existing.PSObject.Properties["port"] -or $Port -gt 0) {
+        Write-Host "      Migrando config.local.json a modo 100% local (se conservó tu token)." -ForegroundColor Yellow
         $needsSave = $true
     }
-}
-
-if ($MqttHost.Trim()) {
-    $cfg.mqtt_host = Normalize-MqttHost -RawHost $MqttHost
-    if ($MqttWsPort -gt 0) {
-        $cfg.mqtt_ws_port = $MqttWsPort
-    }
-    elseif ($cfg.mqtt_host -match "emqx") {
-        $cfg.mqtt_ws_port = 8084
-    }
-    elseif ($cfg.mqtt_host -match "hivemq") {
-        $cfg.mqtt_ws_port = 8884
-    }
-    $needsSave = $true
-}
-elseif ($MqttWsPort -gt 0) {
-    $cfg.mqtt_ws_port = $MqttWsPort
-    $needsSave = $true
-}
-if ($MqttUsername.Trim()) {
-    $cfg.mqtt_username = $MqttUsername.Trim()
-    $needsSave = $true
-}
-if ($MqttPassword.Trim()) {
-    $cfg.mqtt_password = $MqttPassword.Trim()
-    $needsSave = $true
 }
 
 if ($needsSave) {
@@ -212,15 +217,28 @@ if ($needsSave) {
     [System.IO.File]::WriteAllText($ConfigLocalPath, $jsonContent + [Environment]::NewLine, $utf8NoBom)
 }
 
-$mqttReady = (
-    $cfg.mqtt_host -and (-not $cfg.mqtt_host.StartsWith("tu-cluster")) -and
-    $cfg.mqtt_username -and (-not $cfg.mqtt_username.StartsWith("tu-usuario")) -and
-    $cfg.mqtt_password -and (-not $cfg.mqtt_password.StartsWith("tu-password"))
-)
+$activePort = [int]$cfg.port
 
-# 4. Configurar autoarranque silencioso en Windows Startup
+# 4. Configurar regla de Windows Firewall para red Privada (permite acceso desde tu celular en el mismo Wi-Fi)
+$fwRuleName = "NavajaSuiza-LocalBridge-TCP-$activePort"
+Write-Host "[4/5] Verificando Firewall de Windows (puerto TCP $activePort en red Privada)..." -ForegroundColor Yellow
+$existingRule = Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue
+if ($existingRule) {
+    Write-Host "      Regla de Firewall ya existe: $fwRuleName" -ForegroundColor Green
+}
+elseif (Test-IsAdmin) {
+    New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort $activePort -Profile Private -Action Allow | Out-Null
+    Write-Host "      Regla de Firewall creada (solo red Privada): $fwRuleName" -ForegroundColor Green
+}
+else {
+    Write-Host "      [!] Ejecutado sin permisos de Administrador; no se pudo crear la regla de Firewall automáticamente." -ForegroundColor Yellow
+    Write-Host "          Si tu celular no logra abrir la web en tu Wi-Fi, abre PowerShell como Administrador y ejecuta:" -ForegroundColor Yellow
+    Write-Host "          New-NetFirewallRule -DisplayName `"$fwRuleName`" -Direction Inbound -Protocol TCP -LocalPort $activePort -Profile Private -Action Allow" -ForegroundColor White
+}
+
+# 5. Configurar autoarranque silencioso en Windows Startup
 if (-not $SkipAutostart) {
-    Write-Host "[4/4] Configurando autoarranque silencioso en Windows Startup..." -ForegroundColor Yellow
+    Write-Host "[5/5] Configurando autoarranque silencioso en Windows Startup..." -ForegroundColor Yellow
     if (-not (Test-Path $VenvPythonw)) {
         throw "No se encontró pythonw.exe en $VenvPythonw."
     }
@@ -231,45 +249,40 @@ if (-not $SkipAutostart) {
     $shortcut.Arguments = "`"$BridgeScript`""
     $shortcut.WorkingDirectory = $BridgeDir
     $shortcut.WindowStyle = 7
-    $shortcut.Description = "Navaja Suiza PC Bridge (MQTT TLS)"
+    $shortcut.Description = "Navaja Suiza Local PC Bridge (HTTP+SSE)"
     $shortcut.Save()
 
     Write-Host "      Acceso directo creado en: $ShortcutPath" -ForegroundColor Green
 }
 else {
-    Write-Host "[4/4] Autoarranque omitido por parámetro -SkipAutostart." -ForegroundColor DarkYellow
+    Write-Host "[5/5] Autoarranque omitido por parámetro -SkipAutostart." -ForegroundColor DarkYellow
 }
 
-# 5. Reiniciar/iniciar puente solo si las credenciales MQTT ya están configuradas
+# Reiniciar y arrancar puente local en segundo plano
 if (-not $NoStart) {
     Stop-RunningBridge
-    if ($mqttReady) {
-        Write-Host ""
-        Write-Host "Iniciando Navaja Suiza PC Bridge en segundo plano (bandeja del sistema)..." -ForegroundColor Yellow
-        Start-Sleep -Milliseconds 400
-        Start-Process -FilePath $VenvPythonw -ArgumentList "`"$BridgeScript`"" -WorkingDirectory $BridgeDir -WindowStyle Hidden
-        Start-Sleep -Milliseconds 700
-        Write-Host "Puente iniciado. Revisa el icono rojo con cruz blanca en tu bandeja del sistema." -ForegroundColor Green
-    }
-    else {
-        Write-Host ""
-        Write-Host "[!] Aún faltan tus datos del broker MQTT (EMQX Cloud Serverless) en config.local.json." -ForegroundColor Yellow
-        Write-Host "    Complétalos o vuelve a ejecutar este script pasando:" -ForegroundColor Yellow
-        Write-Host "    -MqttHost <cluster> -MqttUsername <usuario> -MqttPassword <clave>" -ForegroundColor White
-    }
+    Write-Host ""
+    Write-Host "Iniciando Navaja Suiza Local Bridge en segundo plano (bandeja del sistema)..." -ForegroundColor Yellow
+    Start-Sleep -Milliseconds 350
+    Start-Process -FilePath $VenvPythonw -ArgumentList "`"$BridgeScript`"" -WorkingDirectory $BridgeDir -WindowStyle Hidden
+    Start-Sleep -Milliseconds 700
+    Write-Host "Puente local activo. Revisa el icono rojo con cruz blanca en tu bandeja del sistema." -ForegroundColor Green
 }
+
+$lanIp = Get-PrimaryLanIp
+$hostName = $env:COMPUTERNAME
 
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "  Resumen de configuración local" -ForegroundColor Green
+Write-Host "  Navaja Suiza 100% Local - Listo para usar" -ForegroundColor Green
 Write-Host "==============================================" -ForegroundColor Cyan
-Write-Host "Archivo (NO subir a Git): $ConfigLocalPath"
+Write-Host "Abre en tu celular (mismo Wi-Fi):" -ForegroundColor Cyan
+Write-Host "  http://${lanIp}:${activePort}" -ForegroundColor White
+Write-Host "  (alternativa mDNS: http://${hostName}.local:${activePort})" -ForegroundColor DarkGray
 Write-Host ""
-Write-Host "  mqtt_host     : $($cfg.mqtt_host)" -ForegroundColor White
-Write-Host "  mqtt_ws_port  : $($cfg.mqtt_ws_port)" -ForegroundColor White
-Write-Host "  mqtt_username : $($cfg.mqtt_username)" -ForegroundColor White
-Write-Host "  topic_base    : $($cfg.topic_base)" -ForegroundColor White
-Write-Host "  token         : $($cfg.token)" -ForegroundColor White
+Write-Host "Token para pegar en #/settings:" -ForegroundColor Cyan
+Write-Host "  $($cfg.token)" -ForegroundColor White
 Write-Host ""
-Write-Host "Tip: puedes importar el contenido completo de config.local.json en #/settings de la web." -ForegroundColor DarkGray
+Write-Host "Configuración guardada en (NO subir a Git):"
+Write-Host "  $ConfigLocalPath" -ForegroundColor DarkGray
 Write-Host ""

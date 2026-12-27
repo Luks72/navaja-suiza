@@ -1,9 +1,10 @@
-"""Navaja Suiza — Puente ultraliviano de Windows hacia MQTT TLS (HiveMQ Cloud).
+"""Navaja Suiza — Puente local ultraliviano para Windows (HTTP + SSE).
 
-Escucha comandos en tiempo real en <topic_base>/cmd, valida el token secreto
-en tiempo constante y ejecuta únicamente servicios permitidos en services.json.
-Publica estado retenido, métricas del PC, Last Will (LWT) y bloque now_bar
-en <topic_base>/status.
+100% local, sin cuentas ni servicios externos:
+- Sirve la interfaz web estática desde ../docs/ en tu red local (y futura VPN WireGuard/Tailscale).
+- Expone API JSON (/api/status, /api/command) y eventos en tiempo real por SSE (/api/events).
+- Valida el token secreto en tiempo constante y ejecuta solo servicios de services.json.
+- Mantiene el contrato JSON now_bar para la futura micro-APK de Samsung Now Bar.
 """
 
 from __future__ import annotations
@@ -11,38 +12,49 @@ from __future__ import annotations
 import argparse
 import ctypes
 import gc
-import hashlib
 import hmac
 import json
 import logging
 import logging.handlers
+import mimetypes
 import os
-import re
+import queue
 import signal
-import ssl
+import socket
 import sys
 import threading
 import time
-import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
-import certifi
-import paho.mqtt.client as mqtt
 import psutil
 
 from service_manager import ServiceManager
 
 BASE_DIR = Path(__file__).resolve().parent
+DOCS_DIR = (BASE_DIR.parent / "docs").resolve()
 CONFIG_PATH = BASE_DIR / "config.local.json"
 SERVICES_PATH = BASE_DIR / "services.json"
 LOGS_DIR = BASE_DIR / "logs"
 LOG_FILE = LOGS_DIR / "bridge.log"
 MUTEX_NAME = "Global\\NavajaSuizaPCBridgeMutex"
 
+MAX_BODY_BYTES = 16_384
+SSE_KEEPALIVE_SECONDS = 20.0
+
 ALLOWED_ACTIONS = frozenset(
     {"ping", "status_all", "start_service", "stop_service", "reload_services"}
 )
+
+# Asegurar MIME types correctos en Windows (algunos registros marcan .js como text/plain)
+mimetypes.add_type("application/javascript; charset=utf-8", ".js")
+mimetypes.add_type("application/javascript; charset=utf-8", ".mjs")
+mimetypes.add_type("text/css; charset=utf-8", ".css")
+mimetypes.add_type("application/manifest+json; charset=utf-8", ".json")
+mimetypes.add_type("image/svg+xml", ".svg")
 
 
 def setup_logging() -> logging.Logger:
@@ -66,7 +78,6 @@ def setup_logging() -> logging.Logger:
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
 
-    # Bajo pythonw.exe, sys.stderr es None; solo adjuntamos consola cuando existe.
     if sys.stderr is not None:
         stream_handler = logging.StreamHandler(sys.stderr)
         stream_handler.setFormatter(formatter)
@@ -109,17 +120,31 @@ def trim_idle_memory() -> None:
             pass
 
 
-def normalize_mqtt_host(raw_host: str) -> str:
-    """Limpia esquemas, puertos o rutas si el usuario pegó una URL completa."""
-    host = str(raw_host or "").strip()
-    host = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", host)
-    host = host.split("/", 1)[0]
-    host = host.split(":", 1)[0]
-    return host.strip()
+def detect_lan_ip() -> str:
+    """Detecta la IP LAN principal del PC consultando la tabla de rutas local (sin tráfico)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+
+    try:
+        hostname_ip = socket.gethostbyname(socket.gethostname())
+        if hostname_ip and not hostname_ip.startswith("127."):
+            return hostname_ip
+    except OSError:
+        pass
+
+    return "127.0.0.1"
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
-    """Carga y valida config.local.json para MQTT sobre TLS."""
+    """Carga y valida config.local.json para el puente HTTP+SSE local."""
     if not config_path.is_file():
         raise FileNotFoundError(
             f"No existe {config_path}. Ejecuta install_windows.ps1 o copia config.example.json."
@@ -129,91 +154,110 @@ def load_config(config_path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("config.local.json debe contener un objeto JSON.")
 
-    mqtt_host = normalize_mqtt_host(str(data.get("mqtt_host", "")))
-    mqtt_username = str(data.get("mqtt_username", "")).strip()
-    mqtt_password = str(data.get("mqtt_password", "")).strip()
-    topic_base = str(data.get("topic_base", "")).strip().strip("/")
     token = str(data.get("token", "")).strip()
+    if not token:
+        raise ValueError("config.local.json debe definir un 'token' no vacío.")
 
-    if not mqtt_host or mqtt_host.startswith("tu-cluster"):
-        raise ValueError(
-            "Debes configurar 'mqtt_host' con el Cluster URL de tu HiveMQ Cloud en config.local.json."
-        )
-    if not mqtt_username or mqtt_username.startswith("tu-usuario"):
-        raise ValueError(
-            "Debes configurar 'mqtt_username' en config.local.json."
-        )
-    if not mqtt_password or mqtt_password.startswith("tu-password"):
-        raise ValueError(
-            "Debes configurar 'mqtt_password' en config.local.json."
-        )
-    if not topic_base or not token:
-        raise ValueError("config.local.json debe definir 'topic_base' y 'token' no vacíos.")
+    host = str(data.get("host", "0.0.0.0")).strip() or "0.0.0.0"
+    port = int(data.get("port", 8765))
+    if not (1024 <= port <= 65535):
+        raise ValueError("El puerto 'port' debe estar entre 1024 y 65535.")
+
+    allowed_origins_raw = data.get("allowed_origins", ["*"])
+    if isinstance(allowed_origins_raw, list):
+        allowed_origins = [str(o).strip() for o in allowed_origins_raw if str(o).strip()]
+    else:
+        allowed_origins = ["*"]
 
     return {
-        "mqtt_host": mqtt_host,
-        "mqtt_port": int(data.get("mqtt_port", 8883)),
-        "mqtt_ws_port": int(data.get("mqtt_ws_port", 8084)),
-        "mqtt_ca_file": str(data.get("mqtt_ca_file", "")).strip(),
-        "mqtt_username": mqtt_username,
-        "mqtt_password": mqtt_password,
-        "topic_base": topic_base,
+        "host": host,
+        "port": port,
         "token": token,
         "enable_tray": bool(data.get("enable_tray", True)),
-        "keepalive_seconds": max(20, min(120, int(data.get("keepalive_seconds", 45)))),
+        "allowed_origins": allowed_origins or ["*"],
     }
 
 
-def compute_status_auth(token: str, event: str, timestamp: int) -> str:
-    """Firma HMAC-SHA256 para autenticar mensajes de estado sin exponer el token."""
-    message = f"{event}:{timestamp}".encode("utf-8")
-    return hmac.new(token.encode("utf-8"), message, hashlib.sha256).hexdigest()
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    """Servidor HTTP multihilo con cierre limpio y reuso inmediato de puerto."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc_value, _ = sys.exc_info()
+        if isinstance(exc_value, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        logging.getLogger("navaja_suiza.http").warning(
+            "Error HTTP desde %s: %s", client_address, exc_value
+        )
 
 
 class NavajaBridge:
-    """Motor principal MQTT TLS + despacho seguro de comandos + telemetría."""
+    """Motor local HTTP + SSE + control seguro de servicios + bandeja Windows."""
 
     def __init__(self, config: dict[str, Any], logger: logging.Logger) -> None:
         self.config = config
         self.logger = logger
         self.service_manager = ServiceManager(SERVICES_PATH)
 
-        self.mqtt_host: str = config["mqtt_host"]
-        self.mqtt_port: int = config["mqtt_port"]
-        self.mqtt_username: str = config["mqtt_username"]
-        self.mqtt_password: str = config["mqtt_password"]
-        self.topic_base: str = config["topic_base"]
+        self.host: str = config["host"]
+        self.port: int = config["port"]
         self.token: str = config["token"]
-        self.keepalive: int = config["keepalive_seconds"]
-
-        self.cmd_topic = f"{self.topic_base}/cmd"
-        self.status_topic = f"{self.topic_base}/status"
+        self.allowed_origins: list[str] = config["allowed_origins"]
+        self.lan_ip: str = detect_lan_ip()
+        self.hostname: str = socket.gethostname()
 
         self.stop_event = threading.Event()
         self._cmd_lock = threading.Lock()
-        self._connection_state = "Iniciando..."
-        self._tray_icon: Any = None
-        self._mqtt_client: mqtt.Client | None = None
+        self._sse_lock = threading.Lock()
+        self._sse_clients: set[queue.Queue[str | None]] = set()
 
-        # Inicializa el muestreo no bloqueante de CPU
+        self._http_server: LocalThreadingHTTPServer | None = None
+        self._server_thread: threading.Thread | None = None
+        self._tray_icon: Any = None
+        self._status_label = "Iniciando..."
+
+        # Inicializa muestreo no bloqueante de CPU
         psutil.cpu_percent(interval=None)
 
     @property
-    def connection_state(self) -> str:
-        return self._connection_state
+    def local_url(self) -> str:
+        return f"http://{self.lan_ip}:{self.port}"
 
-    def _set_connection_state(self, state: str) -> None:
-        self._connection_state = state
+    @property
+    def loopback_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def status_label(self) -> str:
+        return self._status_label
+
+    def _set_status_label(self, label: str) -> None:
+        self._status_label = label
         icon = self._tray_icon
         if icon is not None:
             try:
-                icon.title = f"Navaja Suiza - {state}"
+                icon.title = f"Navaja Suiza - {label}"
                 icon.update_menu()
             except Exception:
                 pass
 
+    def is_valid_token(self, received_token: Any) -> bool:
+        if not isinstance(received_token, str) or not received_token:
+            return False
+        return hmac.compare_digest(received_token, self.token)
+
+    def resolve_cors_origin(self, request_origin: str | None) -> str | None:
+        if not request_origin:
+            return None
+        if "*" in self.allowed_origins:
+            return request_origin
+        if request_origin in self.allowed_origins:
+            return request_origin
+        return None
+
     def _get_system_metrics(self) -> dict[str, int]:
-        """Lectura rápida y liviana de CPU y RAM sin bloquear el hilo."""
         cpu = round(psutil.cpu_percent(interval=None))
         ram = round(psutil.virtual_memory().percent)
         return {
@@ -232,7 +276,7 @@ class NavajaBridge:
         message: str | None = None,
         ok: bool = True,
     ) -> dict[str, Any]:
-        """Construye el paquete JSON estándar + bloque now_bar + firma HMAC."""
+        """Construye el paquete JSON estándar + bloque now_bar."""
         timestamp = int(time.time())
         statuses = self.service_manager.get_all_statuses() if pc_online else {}
         metrics = (
@@ -253,7 +297,8 @@ class NavajaBridge:
             "metrics": metrics,
             "services": statuses,
             "now_bar": now_bar,
-            "auth": compute_status_auth(self.token, event, timestamp),
+            "transport": "local_http_sse",
+            "hostname": self.hostname,
         }
         if action:
             payload["action"] = action
@@ -268,105 +313,85 @@ class NavajaBridge:
 
         return payload
 
-    def publish_status(
-        self,
-        *,
-        event: str = "service_status",
-        pc_online: bool = True,
-        focus_service_id: str | None = None,
-        action: str | None = None,
-        request_id: str | None = None,
-        message: str | None = None,
-        ok: bool = True,
-        wait_for_publish: bool = False,
-    ) -> bool:
-        """Publica el estado retenido (retain=True, QoS 1) en <topic_base>/status."""
-        client = self._mqtt_client
-        if client is None:
-            return False
+    def register_sse_client(self) -> queue.Queue[str | None]:
+        q: queue.Queue[str | None] = queue.Queue(maxsize=32)
+        with self._sse_lock:
+            self._sse_clients.add(q)
+        return q
 
-        payload = self.build_status_payload(
-            event=event,
-            pc_online=pc_online,
-            focus_service_id=focus_service_id,
-            action=action,
-            request_id=request_id,
-            message=message,
-            ok=ok,
-        )
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    def unregister_sse_client(self, q: queue.Queue[str | None]) -> None:
+        with self._sse_lock:
+            self._sse_clients.discard(q)
 
-        try:
-            info = client.publish(self.status_topic, payload=body, qos=1, retain=True)
-            if wait_for_publish:
-                info.wait_for_publish(timeout=3.0)
-            return info.rc == mqtt.MQTT_ERR_SUCCESS
-        except Exception as exc:
-            self.logger.warning("No se pudo publicar estado en MQTT: %s", exc)
-            return False
+    def broadcast_payload(self, payload: dict[str, Any]) -> None:
+        """Envía el evento JSON en tiempo real a todos los clientes SSE conectados."""
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        frame = f"event: status\ndata: {serialized}\n\n"
+        with self._sse_lock:
+            clients = list(self._sse_clients)
 
-    def _is_valid_token(self, received_token: Any) -> bool:
-        if not isinstance(received_token, str) or not received_token:
-            return False
-        return hmac.compare_digest(received_token, self.token)
+        for q in clients:
+            try:
+                q.put_nowait(frame)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(frame)
+                except Exception:
+                    pass
 
-    def handle_command_payload(self, raw_message: str) -> None:
-        """Valida estrictamente el payload JSON y ejecuta solo acciones permitidas."""
-        try:
-            payload = json.loads(raw_message)
-        except json.JSONDecodeError:
-            self.logger.warning("Mensaje ignorado: payload no es JSON válido.")
-            return
-
-        if not isinstance(payload, dict):
-            self.logger.warning("Mensaje ignorado: payload no es un objeto JSON.")
-            return
-
-        if not self._is_valid_token(payload.get("token")):
-            self.logger.warning("Mensaje rechazado: token ausente o inválido.")
-            return
-
+    def execute_command(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Ejecuta únicamente acciones de la lista blanca (ya autenticado)."""
         action = payload.get("action")
         if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
             self.logger.warning("Acción desconocida o no permitida: %r", action)
-            return
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": "unknown_action",
+                "message": f"Acción no permitida: {action!r}",
+            }
 
         request_id = payload.get("request_id")
         if not isinstance(request_id, str):
             request_id = None
 
         with self._cmd_lock:
-            self.logger.info("Comando autenticado recibido: action=%s", action)
+            self.logger.info("Comando local autenticado: action=%s", action)
 
             if action in ("ping", "status_all"):
-                self.publish_status(
+                status_payload = self.build_status_payload(
                     event="service_status",
                     action=action,
                     request_id=request_id,
                     message="Estado del PC actualizado.",
                 )
-                return
+                self.broadcast_payload(status_payload)
+                return HTTPStatus.OK, status_payload
 
             if action == "reload_services":
                 ok, msg = self.service_manager.reload()
-                self.publish_status(
+                status_payload = self.build_status_payload(
                     event="service_status",
                     action=action,
                     request_id=request_id,
                     message=msg,
                     ok=ok,
                 )
-                return
+                self.broadcast_payload(status_payload)
+                return HTTPStatus.OK, status_payload
 
             service_id = payload.get("service_id")
             if not isinstance(service_id, str) or not service_id.strip():
-                self.logger.warning("Acción '%s' ignorada: falta 'service_id'.", action)
-                return
+                return HTTPStatus.BAD_REQUEST, {
+                    "ok": False,
+                    "error": "missing_service_id",
+                    "message": "Falta el campo 'service_id'.",
+                }
             service_id = service_id.strip()
 
             if action == "start_service":
                 result = self.service_manager.start_service(service_id)
-                self.publish_status(
+                status_payload = self.build_status_payload(
                     event="service_status",
                     focus_service_id=service_id,
                     action=action,
@@ -374,11 +399,12 @@ class NavajaBridge:
                     message=result.get("message"),
                     ok=bool(result.get("ok", False)),
                 )
-                return
+                self.broadcast_payload(status_payload)
+                return HTTPStatus.OK, status_payload
 
             if action == "stop_service":
                 result = self.service_manager.stop_service(service_id)
-                self.publish_status(
+                status_payload = self.build_status_payload(
                     event="service_status",
                     focus_service_id=service_id,
                     action=action,
@@ -386,112 +412,258 @@ class NavajaBridge:
                     message=result.get("message"),
                     ok=bool(result.get("ok", False)),
                 )
+                self.broadcast_payload(status_payload)
+                return HTTPStatus.OK, status_payload
 
-    def _create_mqtt_client(self) -> mqtt.Client:
-        """Crea y configura el cliente paho-mqtt sobre TLS con Last Will."""
-        client_id = f"navaja-pc-{uuid.uuid4().hex[:10]}"
-        client = mqtt.Client(
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=client_id,
-            protocol=mqtt.MQTTv311,
-            clean_session=True,
-        )
+        return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "unhandled_action"}
 
-        client.username_pw_set(self.mqtt_username, self.mqtt_password)
+    def _make_handler_class(self) -> type[BaseHTTPRequestHandler]:
+        bridge = self
 
-        ca_file = self.config.get("mqtt_ca_file") or certifi.where()
-        ssl_ctx = ssl.create_default_context(cafile=ca_file)
-        client.tls_set_context(ssl_ctx)
-        client.reconnect_delay_set(min_delay=2, max_delay=60)
+        class NavajaHTTPHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
 
-        # Last Will and Testament (LWT): si el PC se apaga o pierde red abruptamente,
-        # HiveMQ publica automáticamente pc_online=false en <topic_base>/status.
-        lwt_payload = json.dumps(
-            self.build_status_payload(
-                event="service_status",
-                pc_online=False,
-                action="bridge_offline",
-                message="PC desconectado inesperadamente.",
-            ),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        client.will_set(self.status_topic, payload=lwt_payload, qos=1, retain=True)
+            def log_message(self, format: str, *args: Any) -> None:
+                # Evita ruido excesivo y fallos cuando sys.stderr es None bajo pythonw.exe
+                return
 
-        client.on_connect = self._on_connect
-        client.on_disconnect = self._on_disconnect
-        client.on_message = self._on_message
-        return client
+            def _send_cors_headers(self) -> None:
+                origin = bridge.resolve_cors_origin(self.headers.get("Origin"))
+                if origin:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header(
+                        "Access-Control-Allow-Headers",
+                        "Content-Type, X-Navaja-Token",
+                    )
 
-    def _on_connect(
-        self,
-        client: mqtt.Client,
-        userdata: Any,
-        flags: Any,
-        reason_code: Any,
-        properties: Any = None,
-    ) -> None:
-        if reason_code == 0 or not getattr(reason_code, "is_failure", False):
-            self.logger.info(
-                "Conectado a MQTT TLS (%s:%d). Suscribiendo a %s",
-                self.mqtt_host,
-                self.mqtt_port,
-                self.cmd_topic,
-            )
-            client.subscribe(self.cmd_topic, qos=1)
-            self._set_connection_state("Conectado")
-            self.publish_status(event="service_status", action="bridge_online")
-            trim_idle_memory()
-        else:
-            self.logger.error("Conexión MQTT rechazada: %s", reason_code)
-            self._set_connection_state(f"Error auth ({reason_code})")
+            def _send_json(self, status_code: int, data: dict[str, Any]) -> None:
+                body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(status_code)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-    def _on_disconnect(
-        self,
-        client: mqtt.Client,
-        userdata: Any,
-        disconnect_flags: Any,
-        reason_code: Any,
-        properties: Any = None,
-    ) -> None:
-        if not self.stop_event.is_set():
-            self.logger.warning("Desconectado de MQTT (%s). Reconectando...", reason_code)
-            self._set_connection_state("Reconectando...")
+            def _extract_request_token(self, query_params: dict[str, list[str]]) -> str:
+                header_token = self.headers.get("X-Navaja-Token")
+                if header_token:
+                    return header_token.strip()
+                auth_header = self.headers.get("Authorization", "")
+                if auth_header.lower().startswith("bearer "):
+                    return auth_header[7:].strip()
+                q_tokens = query_params.get("token")
+                if q_tokens:
+                    return q_tokens[0].strip()
+                return ""
 
-    def _on_message(
-        self,
-        client: mqtt.Client,
-        userdata: Any,
-        msg: mqtt.MQTTMessage,
-    ) -> None:
-        if msg.topic != self.cmd_topic:
-            return
-        try:
-            raw_text = msg.payload.decode("utf-8")
-        except UnicodeDecodeError:
-            self.logger.warning("Mensaje ignorado: payload no es UTF-8 válido.")
-            return
-        # Ejecutamos en hilo ligero para no bloquear el bucle de red/keepalive MQTT
-        threading.Thread(
-            target=self.handle_command_payload,
-            args=(raw_text,),
-            name="navaja-cmd",
-            daemon=True,
-        ).start()
+            def do_OPTIONS(self) -> None:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self._send_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                path = parsed.path
+                query_params = parse_qs(parsed.query)
+
+                if path == "/api/health":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "app": "navaja-suiza",
+                            "transport": "local_http_sse",
+                            "hostname": bridge.hostname,
+                        },
+                    )
+                    return
+
+                if path == "/api/status":
+                    token = self._extract_request_token(query_params)
+                    if not bridge.is_valid_token(token):
+                        self._send_json(
+                            HTTPStatus.UNAUTHORIZED,
+                            {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, bridge.build_status_payload(action="status_all"))
+                    return
+
+                if path == "/api/events":
+                    token = self._extract_request_token(query_params)
+                    if not bridge.is_valid_token(token):
+                        self._send_json(
+                            HTTPStatus.UNAUTHORIZED,
+                            {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                        )
+                        return
+                    self._handle_sse()
+                    return
+
+                self._serve_static(path)
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path != "/api/command":
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "not_found"},
+                    )
+                    return
+
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_content_length"},
+                    )
+                    return
+
+                if content_length <= 0 or content_length > MAX_BODY_BYTES:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_body_size"},
+                    )
+                    return
+
+                raw_body = self.rfile.read(content_length)
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_json", "message": "JSON inválido."},
+                    )
+                    return
+
+                if not isinstance(payload, dict):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_payload"},
+                    )
+                    return
+
+                query_params = parse_qs(parsed.query)
+                token = self._extract_request_token(query_params) or payload.get("token")
+                if not bridge.is_valid_token(token):
+                    bridge.logger.warning("POST /api/command rechazado: token inválido.")
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                    )
+                    return
+
+                status_code, response_data = bridge.execute_command(payload)
+                self._send_json(status_code, response_data)
+
+            def _handle_sse(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+
+                client_queue = bridge.register_sse_client()
+                try:
+                    initial = bridge.build_status_payload(action="sse_connected")
+                    initial_json = json.dumps(initial, ensure_ascii=False, separators=(",", ":"))
+                    self.wfile.write(f"event: status\ndata: {initial_json}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                    last_send = time.monotonic()
+                    while not bridge.stop_event.is_set():
+                        try:
+                            frame = client_queue.get(timeout=1.0)
+                        except queue.Empty:
+                            if time.monotonic() - last_send >= SSE_KEEPALIVE_SECONDS:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_send = time.monotonic()
+                            continue
+
+                        if frame is None:
+                            break
+                        self.wfile.write(frame.encode("utf-8"))
+                        self.wfile.flush()
+                        last_send = time.monotonic()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    bridge.unregister_sse_client(client_queue)
+
+            def _serve_static(self, raw_path: str) -> None:
+                if not DOCS_DIR.is_dir():
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "docs_dir_missing"},
+                    )
+                    return
+
+                clean_rel = unquote(raw_path).lstrip("/")
+                if not clean_rel or clean_rel.endswith("/"):
+                    clean_rel = f"{clean_rel}index.html"
+
+                try:
+                    candidate = (DOCS_DIR / clean_rel).resolve()
+                    if not candidate.is_relative_to(DOCS_DIR):
+                        self.send_error(HTTPStatus.FORBIDDEN, "Acceso denegado")
+                        return
+                except Exception:
+                    self.send_error(HTTPStatus.BAD_REQUEST, "Ruta inválida")
+                    return
+
+                if not candidate.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND, "Archivo no encontrado")
+                    return
+
+                try:
+                    content = candidate.read_bytes()
+                except OSError:
+                    self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "Error leyendo archivo")
+                    return
+
+                ctype, _ = mimetypes.guess_type(str(candidate))
+                if not ctype:
+                    ctype = "application/octet-stream"
+                if ctype.startswith("text/") and "charset=" not in ctype:
+                    ctype = f"{ctype}; charset=utf-8"
+
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(content)))
+                if candidate.name in ("sw.js", "index.html"):
+                    self.send_header("Cache-Control", "no-cache")
+                else:
+                    self.send_header("Cache-Control", "public, max-age=300")
+                self.end_headers()
+                self.wfile.write(content)
+
+        return NavajaHTTPHandler
 
     def reload_from_tray(self) -> None:
         ok, msg = self.service_manager.reload()
         self.logger.info("Recarga manual desde bandeja: %s", msg)
-        threading.Thread(
-            target=self.publish_status,
-            kwargs={
-                "event": "service_status",
-                "action": "reload_services",
-                "message": msg,
-                "ok": ok,
-            },
-            daemon=True,
-        ).start()
+        payload = self.build_status_payload(
+            action="reload_services",
+            message=msg,
+            ok=ok,
+        )
+        self.broadcast_payload(payload)
+
+    def open_web_panel(self) -> None:
+        try:
+            if os.name == "nt":
+                os.startfile(self.loopback_url)  # type: ignore[attr-defined]
+        except OSError as exc:
+            self.logger.error("No se pudo abrir el panel web: %s", exc)
 
     def open_logs_folder(self) -> None:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -501,34 +673,58 @@ class NavajaBridge:
         except OSError as exc:
             self.logger.error("No se pudo abrir la carpeta de logs: %s", exc)
 
+    def start_http_server(self) -> None:
+        handler_cls = self._make_handler_class()
+        self._http_server = LocalThreadingHTTPServer((self.host, self.port), handler_cls)
+        self._server_thread = threading.Thread(
+            target=self._http_server.serve_forever,
+            kwargs={"poll_interval": 0.5},
+            name="navaja-local-http",
+            daemon=True,
+        )
+        self._server_thread.start()
+        self._set_status_label(f"Local ({self.local_url})")
+        self.logger.info(
+            "Servidor local escuchando en %s:%d (LAN: %s | Host: http://%s.local:%d)",
+            self.host,
+            self.port,
+            self.local_url,
+            self.hostname,
+            self.port,
+        )
+
     def shutdown(self) -> None:
-        """Detiene limpiamente MQTT, publica offline y cierra la bandeja."""
+        """Notifica offline a los clientes SSE, detiene el servidor HTTP y cierra la bandeja."""
         if self.stop_event.is_set():
             return
-        self.logger.info("Cerrando Navaja Suiza PC Bridge...")
+        self.logger.info("Cerrando Navaja Suiza Local Bridge...")
         self.stop_event.set()
 
-        client = self._mqtt_client
-        if client is not None:
+        try:
+            offline_payload = self.build_status_payload(
+                pc_online=False,
+                action="bridge_offline",
+                message="Puente local detenido.",
+            )
+            self.broadcast_payload(offline_payload)
+        except Exception:
+            pass
+
+        with self._sse_lock:
+            for q in list(self._sse_clients):
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
+
+        server = self._http_server
+        if server is not None:
+            self._http_server = None
             try:
-                self.publish_status(
-                    event="service_status",
-                    pc_online=False,
-                    action="bridge_offline",
-                    message="Puente PC detenido.",
-                    wait_for_publish=True,
-                )
+                server.shutdown()
+                server.server_close()
             except Exception:
                 pass
-            try:
-                client.disconnect()
-            except Exception:
-                pass
-            try:
-                client.loop_stop()
-            except Exception:
-                pass
-            self._mqtt_client = None
 
         icon = self._tray_icon
         if icon is not None:
@@ -538,19 +734,8 @@ class NavajaBridge:
                 pass
 
     def start(self, enable_tray: bool) -> None:
-        """Arranca el cliente MQTT TLS y la bandeja del sistema."""
-        self._set_connection_state("Conectando...")
-        self._mqtt_client = self._create_mqtt_client()
-        try:
-            self._mqtt_client.connect_async(
-                self.mqtt_host,
-                self.mqtt_port,
-                keepalive=self.keepalive,
-            )
-            self._mqtt_client.loop_start()
-        except Exception as exc:
-            self.logger.exception("Error iniciando cliente MQTT: %s", exc)
-            self._set_connection_state("Error de conexión")
+        """Arranca el servidor HTTP+SSE local y la bandeja del sistema."""
+        self.start_http_server()
 
         if enable_tray:
             try:
@@ -562,6 +747,7 @@ class NavajaBridge:
                     exc,
                 )
 
+        trim_idle_memory()
         try:
             while not self.stop_event.is_set():
                 self.stop_event.wait(1.0)
@@ -590,6 +776,9 @@ class NavajaBridge:
     def _run_tray(self) -> None:
         import pystray
 
+        def on_open_web(icon: Any, item: Any) -> None:
+            self.open_web_panel()
+
         def on_open_logs(icon: Any, item: Any) -> None:
             self.open_logs_folder()
 
@@ -601,11 +790,12 @@ class NavajaBridge:
 
         menu = pystray.Menu(
             pystray.MenuItem(
-                lambda item: f"Estado: Navaja Suiza ({self.connection_state})",
+                lambda item: f"Estado: Navaja Suiza ({self.status_label})",
                 None,
                 enabled=False,
             ),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Abrir panel web", on_open_web),
             pystray.MenuItem("Abrir carpeta de logs", on_open_logs),
             pystray.MenuItem("Recargar services.json", on_reload),
             pystray.Menu.SEPARATOR,
@@ -615,7 +805,7 @@ class NavajaBridge:
         self._tray_icon = pystray.Icon(
             "navaja_suiza_bridge",
             self._create_tray_image(),
-            "Navaja Suiza - Iniciando...",
+            f"Navaja Suiza - {self.status_label}",
             menu,
         )
         trim_idle_memory()
@@ -623,7 +813,7 @@ class NavajaBridge:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Navaja Suiza PC Bridge (MQTT TLS)")
+    parser = argparse.ArgumentParser(description="Navaja Suiza PC Bridge (100% Local HTTP + SSE)")
     parser.add_argument(
         "--no-tray",
         action="store_true",
@@ -632,7 +822,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Valida importaciones, services.json y configuración sin conectarse a la red.",
+        help="Valida importaciones, services.json y configuración sin abrir puertos.",
     )
     return parser.parse_args()
 
@@ -646,15 +836,14 @@ def main() -> int:
         statuses = manager.get_all_statuses()
         logger.info("Check OK - Servicios cargados: %s", list(statuses.keys()))
         if CONFIG_PATH.is_file():
-            try:
-                cfg = load_config(CONFIG_PATH)
-                logger.info(
-                    "config.local.json válido (host=%s, topic_base=%s).",
-                    cfg["mqtt_host"],
-                    cfg["topic_base"],
-                )
-            except Exception as exc:
-                logger.warning("config.local.json pendiente de completar: %s", exc)
+            cfg = load_config(CONFIG_PATH)
+            logger.info(
+                "config.local.json válido (listen=%s:%d, LAN=http://%s:%d).",
+                cfg["host"],
+                cfg["port"],
+                detect_lan_ip(),
+                cfg["port"],
+            )
         else:
             logger.info("config.local.json aún no existe (se generará con install_windows.ps1).")
         return 0
@@ -685,9 +874,8 @@ def main() -> int:
     try:
         use_tray = bool(config["enable_tray"]) and not args.no_tray
         logger.info(
-            "Iniciando Navaja Suiza PC Bridge (MQTT=%s:%d, tray=%s, servicios=%s).",
-            config["mqtt_host"],
-            config["mqtt_port"],
+            "Iniciando Navaja Suiza Local Bridge (puerto=%d, tray=%s, servicios=%s).",
+            config["port"],
             use_tray,
             bridge.service_manager.list_service_ids(),
         )
