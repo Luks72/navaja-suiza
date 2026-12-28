@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 import gc
 import hmac
 import json
@@ -21,6 +22,7 @@ import os
 import queue
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -57,8 +59,22 @@ MAX_CLIPBOARD_BODY_BYTES = 1_048_576
 SSE_KEEPALIVE_SECONDS = 20.0
 
 ALLOWED_ACTIONS = frozenset(
-    {"ping", "status_all", "start_service", "stop_service", "reload_services"}
+    {
+        "ping",
+        "status_all",
+        "start_service",
+        "stop_service",
+        "reload_services",
+        "display_off",
+        "shutdown_pc",
+        "cancel_shutdown",
+    }
 )
+
+HWND_BROADCAST = 0xFFFF
+WM_SYSCOMMAND = 0x0112
+SC_MONITORPOWER = 0xF170
+MONITOR_POWER_OFF = 2
 
 # Asegurar MIME types correctos en Windows (algunos registros marcan .js como text/plain)
 mimetypes.add_type("application/javascript; charset=utf-8", ".js")
@@ -129,6 +145,62 @@ def trim_idle_memory() -> None:
             )
         except Exception:
             pass
+
+
+def turn_off_display() -> None:
+    """Apaga únicamente los monitores de Windows sin suspender el PC."""
+    if os.name != "nt":
+        raise RuntimeError("Apagar pantalla solo está soportado en Windows.")
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = [
+        ctypes.wintypes.HWND,
+        ctypes.wintypes.UINT,
+        ctypes.wintypes.WPARAM,
+        ctypes.wintypes.LPARAM,
+    ]
+    user32.PostMessageW.restype = ctypes.wintypes.BOOL
+    ok = user32.PostMessageW(
+        HWND_BROADCAST,
+        WM_SYSCOMMAND,
+        SC_MONITORPOWER,
+        MONITOR_POWER_OFF,
+    )
+    if not ok:
+        raise OSError("Windows rechazó el comando para apagar la pantalla.")
+
+
+def trigger_pc_shutdown(delay_seconds: int = 5) -> None:
+    """Ejecuta shutdown.exe de Windows de forma segura (sin shell=True)."""
+    if os.name != "nt":
+        raise RuntimeError("Apagar PC solo está soportado en Windows.")
+    shutdown_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "shutdown.exe"
+    delay = max(0, min(60, int(delay_seconds)))
+    subprocess.run(
+        [
+            str(shutdown_exe),
+            "/s",
+            "/t",
+            str(delay),
+            "/c",
+            "Apagado solicitado desde Navaja Suiza",
+        ],
+        check=True,
+        shell=False,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+def cancel_pc_shutdown() -> None:
+    """Cancela un apagado programado pendiente (shutdown /a)."""
+    if os.name != "nt":
+        raise RuntimeError("Solo soportado en Windows.")
+    shutdown_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "shutdown.exe"
+    subprocess.run(
+        [str(shutdown_exe), "/a"],
+        check=True,
+        shell=False,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
 
 
 def detect_lan_ip() -> str:
@@ -431,6 +503,68 @@ class NavajaBridge:
                 )
                 self.broadcast_payload(status_payload)
                 return HTTPStatus.OK, status_payload
+
+            if action == "display_off":
+                try:
+                    # Breve pausa en segundo plano para responder HTTP antes de apagar monitor
+                    threading.Timer(0.25, turn_off_display).start()
+                    status_payload = self.build_status_payload(
+                        event="service_status",
+                        action=action,
+                        request_id=request_id,
+                        message="Pantalla del PC apagada.",
+                    )
+                    self.broadcast_payload(status_payload)
+                    return HTTPStatus.OK, status_payload
+                except Exception as exc:
+                    return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                        "ok": False,
+                        "error": "display_off_failed",
+                        "message": f"No se pudo apagar la pantalla: {exc}",
+                    }
+
+            if action == "shutdown_pc":
+                if payload.get("confirm") is not True:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "ok": False,
+                        "error": "confirmation_required",
+                        "message": "Se requiere confirmación explícita (confirm: true) para apagar el PC.",
+                    }
+                try:
+                    trigger_pc_shutdown(delay_seconds=5)
+                except Exception as exc:
+                    return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                        "ok": False,
+                        "error": "shutdown_failed",
+                        "message": f"No se pudo iniciar el apagado: {exc}",
+                    }
+                status_payload = self.build_status_payload(
+                    event="service_status",
+                    pc_online=False,
+                    action=action,
+                    request_id=request_id,
+                    message="El PC se apagará en 5 segundos.",
+                )
+                self.broadcast_payload(status_payload)
+                return HTTPStatus.OK, status_payload
+
+            if action == "cancel_shutdown":
+                try:
+                    cancel_pc_shutdown()
+                    status_payload = self.build_status_payload(
+                        event="service_status",
+                        action=action,
+                        request_id=request_id,
+                        message="Apagado cancelado.",
+                    )
+                    self.broadcast_payload(status_payload)
+                    return HTTPStatus.OK, status_payload
+                except Exception as exc:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "ok": False,
+                        "error": "cancel_shutdown_failed",
+                        "message": f"No había un apagado pendiente o no se pudo cancelar: {exc}",
+                    }
 
             service_id = payload.get("service_id")
             if not isinstance(service_id, str) or not service_id.strip():

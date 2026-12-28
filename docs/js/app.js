@@ -286,6 +286,25 @@ const commands = {
   async reloadServices() {
     await client.reloadServices();
   },
+  async displayOff() {
+    setPendingAction("power:display_off", true);
+    try {
+      await client.displayOff();
+    } finally {
+      setPendingAction("power:display_off", false);
+    }
+  },
+  async shutdownPc() {
+    setPendingAction("power:shutdown_pc", true);
+    try {
+      await client.shutdownPc();
+    } finally {
+      setPendingAction("power:shutdown_pc", false);
+    }
+  },
+  async cancelShutdown() {
+    await client.cancelShutdown();
+  },
 };
 
 /* ==========================================================================
@@ -332,6 +351,77 @@ function updateTopBar(snapshot) {
    Vistas SPA: Home (#/), Herramienta (#/tool/:id), Ajustes (#/settings)
    ========================================================================== */
 
+function openShutdownConfirmModal(snapshot) {
+  const existing = document.getElementById("shutdown-modal");
+  if (existing) existing.remove();
+
+  const runningNames = Object.entries(snapshot.services || {})
+    .filter(([, svc]) => Boolean(svc?.running))
+    .map(([id, svc]) => svc?.name || id);
+
+  const activeWarningHtml =
+    runningNames.length > 0
+      ? `
+        <div class="modal-warning">
+          <strong>Servicios activos ahora:</strong> ${escapeHtml(runningNames.join(", "))}.
+          Si apagas el PC se cerrarán inmediatamente.
+        </div>
+      `
+      : "";
+
+  const backdrop = document.createElement("div");
+  backdrop.id = "shutdown-modal";
+  backdrop.className = "modal-backdrop";
+  backdrop.setAttribute("role", "dialog");
+  backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("aria-labelledby", "shutdown-modal-title");
+  backdrop.innerHTML = `
+    <div class="modal-card">
+      <h2 id="shutdown-modal-title" class="modal-title">⏻ ¿Apagar el PC?</h2>
+      <p class="modal-body">
+        El PC se apagará en <strong>5 segundos</strong> y perderás conexión hasta volver a encenderlo manualmente.
+      </p>
+      ${activeWarningHtml}
+      <div class="modal-actions">
+        <button id="modal-btn-cancel" type="button" class="btn">Cancelar</button>
+        <button id="modal-btn-confirm" type="button" class="btn btn--danger-solid">Sí, apagar PC</button>
+      </div>
+    </div>
+  `;
+
+  function closeModal() {
+    window.removeEventListener("keydown", onKeyDown);
+    backdrop.remove();
+  }
+
+  function onKeyDown(ev) {
+    if (ev.key === "Escape") closeModal();
+  }
+
+  backdrop.addEventListener("click", (ev) => {
+    if (ev.target === backdrop) closeModal();
+  });
+
+  backdrop.querySelector("#modal-btn-cancel").addEventListener("click", closeModal);
+  backdrop.querySelector("#modal-btn-confirm").addEventListener("click", async () => {
+    const confirmBtn = backdrop.querySelector("#modal-btn-confirm");
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = "Apagando...";
+    try {
+      await commands.shutdownPc();
+      closeModal();
+    } catch (err) {
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = "Sí, apagar PC";
+      showToast(err.message || "No se pudo apagar el PC.", "error");
+    }
+  });
+
+  window.addEventListener("keydown", onKeyDown);
+  document.body.appendChild(backdrop);
+  backdrop.querySelector("#modal-btn-cancel")?.focus();
+}
+
 function renderHomeView(appEl) {
   function draw(snapshot) {
     const setupBanner = snapshot.configured
@@ -368,6 +458,39 @@ function renderHomeView(appEl) {
         </div>
       `
       : "";
+
+    const displayBusy = Boolean(snapshot.pendingActions?.["power:display_off"]);
+    const shutdownBusy = Boolean(snapshot.pendingActions?.["power:shutdown_pc"]);
+    const powerDisabled = !snapshot.configured || !snapshot.pcOnline;
+
+    const powerBarHtml = `
+      <section class="category-section" aria-label="Control rápido de energía del PC">
+        <div class="category-header">
+          <h2 class="category-title">
+            <span aria-hidden="true">⚡</span>
+            Energía del PC
+          </h2>
+        </div>
+        <div class="power-bar">
+          <button
+            id="home-btn-display-off"
+            type="button"
+            class="btn power-btn"
+            ${powerDisabled || displayBusy ? "disabled" : ""}
+          >
+            🌙 ${displayBusy ? "Apagando..." : "Apagar pantalla"}
+          </button>
+          <button
+            id="home-btn-shutdown-pc"
+            type="button"
+            class="btn btn--stop power-btn"
+            ${powerDisabled || shutdownBusy ? "disabled" : ""}
+          >
+            ⏻ ${shutdownBusy ? "Apagando..." : "Apagar PC"}
+          </button>
+        </div>
+      </section>
+    `;
 
     const sectionsHtml = CATEGORIES.map((cat) => {
       const items = TOOLS.filter((t) => t.category === cat.id);
@@ -438,11 +561,27 @@ function renderHomeView(appEl) {
       `;
     }).join("");
 
-    appEl.innerHTML = `${setupBanner}${telemetryStrip}${sectionsHtml}`;
+    appEl.innerHTML = `${setupBanner}${telemetryStrip}${powerBarHtml}${sectionsHtml}`;
+
+    appEl.querySelector("#home-btn-display-off")?.addEventListener("click", async () => {
+      try {
+        await commands.displayOff();
+      } catch (err) {
+        showToast(err.message || "No se pudo apagar la pantalla.", "error");
+      }
+    });
+
+    appEl.querySelector("#home-btn-shutdown-pc")?.addEventListener("click", () => {
+      openShutdownConfirmModal(getState());
+    });
   }
 
   draw(getState());
-  return subscribe(draw);
+  const unsub = subscribe(draw);
+  return () => {
+    unsub();
+    document.getElementById("shutdown-modal")?.remove();
+  };
 }
 
 async function renderToolView(appEl, toolId) {

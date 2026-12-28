@@ -526,6 +526,18 @@ export class LocalBridgeClient {
     return this.sendCommand("reload_services");
   }
 
+  displayOff() {
+    return this.sendCommand("display_off");
+  }
+
+  shutdownPc() {
+    return this.sendCommand("shutdown_pc", { confirm: true });
+  }
+
+  cancelShutdown() {
+    return this.sendCommand("cancel_shutdown");
+  }
+
   async fetchServiceTelemetry(serviceId) {
     this._config = loadConfig();
     if (!isConfigured(this._config)) {
