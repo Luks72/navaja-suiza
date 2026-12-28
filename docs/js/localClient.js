@@ -217,9 +217,10 @@ async function probeHealth(baseUrl, timeoutMs = 2500) {
 }
 
 export class LocalBridgeClient {
-  constructor({ onConnectionChange, onStatusMessage, onError } = {}) {
+  constructor({ onConnectionChange, onStatusMessage, onCustomEvent, onError } = {}) {
     this._onConnectionChange = onConnectionChange || (() => {});
     this._onStatusMessage = onStatusMessage || (() => {});
+    this._onCustomEvent = onCustomEvent || (() => {});
     this._onError = onError || (() => {});
 
     this._config = loadConfig();
@@ -394,6 +395,17 @@ export class LocalBridgeClient {
     es.addEventListener("status", handleStatusEvent);
     es.onmessage = handleStatusEvent;
 
+    for (const customEvt of ["drop", "clipboard"]) {
+      es.addEventListener(customEvt, (event) => {
+        if (this._eventSource !== es) return;
+        try {
+          this._onCustomEvent(customEvt, JSON.parse(event.data));
+        } catch {
+          // Ignorar trama malformada
+        }
+      });
+    }
+
     es.onerror = () => {
       if (this._eventSource !== es || this._intentionalClose) return;
       es.close();
@@ -536,5 +548,133 @@ export class LocalBridgeClient {
       return { ok: false, available: false };
     }
     return resp.json();
+  }
+
+  async _ensureReadyUrlAndToken() {
+    this._config = loadConfig();
+    if (!isConfigured(this._config)) {
+      throw new Error("Configura tu token en Ajustes primero.");
+    }
+    const baseUrl = this._activeBaseUrl || (await this._resolveReachableUrl());
+    if (!baseUrl) {
+      throw new Error("No hay URL del servidor PC configurada.");
+    }
+    return { baseUrl, token: this._config.token };
+  }
+
+  async getClipboard() {
+    const { baseUrl, token } = await this._ensureReadyUrlAndToken();
+    const resp = await fetch(`${baseUrl}/api/clipboard`, {
+      method: "GET",
+      cache: "no-store",
+      headers: { "X-Navaja-Token": token },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.message || `Error HTTP ${resp.status} leyendo portapapeles.`);
+    }
+    return data;
+  }
+
+  async setClipboard(text) {
+    const { baseUrl, token } = await this._ensureReadyUrlAndToken();
+    const resp = await fetch(`${baseUrl}/api/clipboard`, {
+      method: "POST",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Navaja-Token": token,
+      },
+      body: JSON.stringify({ text: String(text ?? "") }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.message || `Error HTTP ${resp.status} escribiendo portapapeles.`);
+    }
+    return data;
+  }
+
+  async listDropFiles() {
+    const { baseUrl, token } = await this._ensureReadyUrlAndToken();
+    const resp = await fetch(`${baseUrl}/api/drop/files`, {
+      method: "GET",
+      cache: "no-store",
+      headers: { "X-Navaja-Token": token },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.message || `Error HTTP ${resp.status} listando archivos.`);
+    }
+    return data;
+  }
+
+  getDropDownloadUrl(filename) {
+    const cfg = loadConfig();
+    const baseUrl = this.activeBaseUrl || cfg.serverUrl;
+    if (!baseUrl || !cfg.token) return "#";
+    return `${baseUrl}/api/drop/files/${encodeURIComponent(filename)}?token=${encodeURIComponent(
+      cfg.token
+    )}`;
+  }
+
+  async deleteDropFile(filename) {
+    const { baseUrl, token } = await this._ensureReadyUrlAndToken();
+    const resp = await fetch(`${baseUrl}/api/drop/files/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+      cache: "no-store",
+      headers: { "X-Navaja-Token": token },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.message || `Error HTTP ${resp.status} eliminando archivo.`);
+    }
+    return data;
+  }
+
+  async uploadDropFile(file, onProgress) {
+    const { baseUrl, token } = await this._ensureReadyUrlAndToken();
+    const encodedName = encodeURIComponent(file.name || "archivo.bin");
+    const uploadUrl = `${baseUrl}/api/drop/upload?name=${encodedName}`;
+
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const startedAt = performance.now();
+
+      xhr.open("POST", uploadUrl, true);
+      xhr.setRequestHeader("X-Navaja-Token", token);
+      xhr.setRequestHeader("X-File-Name", encodedName);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || typeof onProgress !== "function") return;
+        const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+        onProgress({
+          loaded: ev.loaded,
+          total: ev.total,
+          percent: Math.min(100, Math.round((ev.loaded / ev.total) * 100)),
+          bytesPerSec: ev.loaded / elapsedSec,
+        });
+      };
+
+      xhr.onerror = () => {
+        reject(new Error("Error de red al subir el archivo al PC."));
+      };
+
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {
+          data = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          reject(new Error(data.message || `Error HTTP ${xhr.status} al subir archivo.`));
+        }
+      };
+
+      xhr.send(file);
+    });
   }
 }

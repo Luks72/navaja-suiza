@@ -1,4 +1,4 @@
-const CACHE_NAME = "navaja-suiza-shell-v6";
+const CACHE_NAME = "navaja-suiza-shell-v7";
 
 const SHELL_ASSETS = [
   "./",
@@ -10,6 +10,8 @@ const SHELL_ASSETS = [
   "./js/registry.js",
   "./js/tools/serverLauncher.js",
   "./js/tools/imgburnViewer.js",
+  "./js/tools/clipboardDrop.js",
+  "./js/tools/webAppFrame.js",
   "./js/tools/exampleTool.js",
   "./icons/icon.svg",
   "./icons/icon-192.png",
@@ -45,9 +47,9 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
-  // Nunca interceptar llamadas de otros orígenes ni endpoints /api/ (especialmente SSE /api/events)
+  // Nunca interceptar tráfico externo, endpoints /api/ ni apps montadas /apps/
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/api/")) return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/apps/")) return;
 
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {

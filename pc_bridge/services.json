@@ -55,5 +55,11 @@
         "accent": "#f59e0b"
       }
     }
+  },
+  "static_apps": {
+    "caratulas-ps2": {
+      "name": "Carátulas PS2",
+      "directory": "D:\\mil weas\\miniproyectos\\caratulas-ps2"
+    }
   }
 }

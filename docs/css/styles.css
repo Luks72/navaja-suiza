@@ -913,6 +913,140 @@ details summary {
   border-color: rgba(245, 158, 11, 0.5);
 }
 
+/* ---------- LAN Drop, Clipboard History & Embedded WebApps ---------- */
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 22px 14px;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed var(--border-strong);
+  background: rgba(56, 189, 248, 0.05);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.18s, background-color 0.18s, transform 0.12s;
+}
+
+.dropzone:hover,
+.dropzone--active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.dropzone:active {
+  transform: scale(0.99);
+}
+
+.dropzone-icon {
+  font-size: 1.65rem;
+}
+
+.dropzone-title {
+  font-size: 0.92rem;
+  color: var(--text);
+}
+
+.dropzone-sub {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.file-row-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.file-row-name {
+  font-weight: 600;
+  font-size: 0.87rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-row-meta {
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.file-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.history-list {
+  display: grid;
+  gap: 6px;
+}
+
+.history-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  text-align: left;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.history-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-card-hover);
+}
+
+.history-chip-text {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.webapp-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.webapp-frame-wrap {
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #0d1117;
+  box-shadow: var(--shadow-sm);
+}
+
+.webapp-iframe {
+  display: block;
+  width: 100%;
+  height: calc(100dvh - 190px);
+  min-height: 520px;
+  border: 0;
+  background: #0d1117;
+}
+
 /* ---------- Animations & Compact Edge Panel ---------- */
 @keyframes spin {
   to {

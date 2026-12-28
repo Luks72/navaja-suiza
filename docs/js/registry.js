@@ -19,6 +19,8 @@ export const CATEGORIES = [
 export const RENDERERS = {
   serverLauncher: () => import("./tools/serverLauncher.js"),
   imgburnViewer: () => import("./tools/imgburnViewer.js"),
+  clipboardDrop: () => import("./tools/clipboardDrop.js"),
+  webAppFrame: () => import("./tools/webAppFrame.js"),
   exampleTool: () => import("./tools/exampleTool.js"),
 };
 
@@ -46,6 +48,27 @@ export const TOOLS = [
     mockServiceId: "imgburn-viewer-mock",
     serviceIds: ["imgburn-viewer", "imgburn-viewer-mock"],
     urlHint: "http://{host}:8080",
+  },
+  {
+    id: "clipboard-drop",
+    name: "Portapapeles & LAN Drop",
+    description: "Copia texto/links PC ↔ Celular y envía o descarga archivos por Wi-Fi.",
+    category: "tools",
+    icon: "📋",
+    accent: "#38bdf8",
+    renderer: "clipboardDrop",
+  },
+  {
+    id: "caratulas-ps2",
+    name: "Carátulas PS2",
+    description: "Busca juegos PS2, arma grillas en alta resolución y descarga PNG.",
+    category: "tools",
+    icon: "🎮",
+    accent: "#6366f1",
+    renderer: "webAppFrame",
+    localAppPath: "/apps/caratulas-ps2/",
+    fallbackUrl: "https://Luks72.github.io/ps2-cover-grid/",
+    badgeLabel: "App Local",
   },
   {
     id: "pc-monitor",

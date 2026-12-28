@@ -71,6 +71,7 @@ function showToast(message, type = "info", durationMs = 3600) {
    ========================================================================== */
 
 const listeners = new Set();
+const customEventListeners = new Set();
 const toastedRequestIds = new Set();
 let currentCleanup = null;
 
@@ -116,6 +117,11 @@ function subscribe(listener) {
   return () => listeners.delete(listener);
 }
 
+function onCustomEvent(listener) {
+  customEventListeners.add(listener);
+  return () => customEventListeners.delete(listener);
+}
+
 function setPendingAction(key, isPending) {
   if (isPending) {
     state.pendingActions[key] = true;
@@ -149,6 +155,16 @@ const client = new LocalBridgeClient({
     state.lastError = errMsg;
     showToast(errMsg, "error", 5000);
     notifyListeners();
+  },
+
+  onCustomEvent(eventName, payload) {
+    for (const fn of customEventListeners) {
+      try {
+        fn(eventName, payload);
+      } catch (err) {
+        console.error("Error en listener de evento SSE:", err);
+      }
+    }
   },
 
   onStatusMessage(payload, meta = {}) {
@@ -381,10 +397,11 @@ function renderHomeView(appEl) {
               </span>
             `;
           } else {
+            const labelText = tool.badgeLabel || (snapshot.pcOnline ? "Online" : "Local");
             badgeHtml = `
               <span class="live-badge ${snapshot.pcOnline ? "live-badge--on" : "live-badge--off"}">
                 <span class="live-badge-dot"></span>
-                ${snapshot.pcOnline ? "Online" : "Local"}
+                ${escapeHtml(labelText)}
               </span>
             `;
           }
@@ -471,6 +488,7 @@ async function renderToolView(appEl, toolId) {
     tool,
     getState,
     subscribe,
+    onEvent: onCustomEvent,
     client,
     commands,
     toast: showToast,

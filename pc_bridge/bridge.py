@@ -29,11 +29,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import urlopen
 
 import psutil
 
+from clipboard_drop import (
+    DEFAULT_MAX_UPLOAD_BYTES,
+    STREAM_CHUNK_SIZE,
+    LanDropManager,
+    get_clipboard_history,
+    get_clipboard_text,
+    set_clipboard_text,
+)
 from service_manager import ServiceManager
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -45,6 +53,7 @@ LOG_FILE = LOGS_DIR / "bridge.log"
 MUTEX_NAME = "Global\\NavajaSuizaPCBridgeMutex"
 
 MAX_BODY_BYTES = 16_384
+MAX_CLIPBOARD_BODY_BYTES = 1_048_576
 SSE_KEEPALIVE_SECONDS = 20.0
 
 ALLOWED_ACTIONS = frozenset(
@@ -171,12 +180,15 @@ def load_config(config_path: Path) -> dict[str, Any]:
     else:
         allowed_origins = ["*"]
 
+    drop_dir_raw = str(data.get("drop_dir", "")).strip()
     return {
         "host": host,
         "port": port,
         "token": token,
         "enable_tray": bool(data.get("enable_tray", True)),
         "allowed_origins": allowed_origins or ["*"],
+        "drop_dir": Path(drop_dir_raw) if drop_dir_raw else None,
+        "max_upload_bytes": int(data.get("max_upload_bytes", DEFAULT_MAX_UPLOAD_BYTES)),
     }
 
 
@@ -202,6 +214,10 @@ class NavajaBridge:
         self.config = config
         self.logger = logger
         self.service_manager = ServiceManager(SERVICES_PATH)
+        self.lan_drop = LanDropManager(
+            drop_dir=config.get("drop_dir"),
+            max_upload_bytes=int(config.get("max_upload_bytes", DEFAULT_MAX_UPLOAD_BYTES)),
+        )
 
         self.host: str = config["host"]
         self.port: int = config["port"]
@@ -325,10 +341,10 @@ class NavajaBridge:
         with self._sse_lock:
             self._sse_clients.discard(q)
 
-    def broadcast_payload(self, payload: dict[str, Any]) -> None:
+    def broadcast_payload(self, payload: dict[str, Any], event_name: str = "status") -> None:
         """Envía el evento JSON en tiempo real a todos los clientes SSE conectados."""
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        frame = f"event: status\ndata: {serialized}\n\n"
+        frame = f"event: {event_name}\ndata: {serialized}\n\n"
         with self._sse_lock:
             clients = list(self._sse_clients)
 
@@ -468,10 +484,10 @@ class NavajaBridge:
                 if origin:
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                     self.send_header(
                         "Access-Control-Allow-Headers",
-                        "Content-Type, X-Navaja-Token",
+                        "Content-Type, X-Navaja-Token, X-File-Name",
                     )
 
             def _send_json(self, status_code: int, data: dict[str, Any]) -> None:
@@ -554,10 +570,116 @@ class NavajaBridge:
                     self._send_json(status_code, data)
                     return
 
+                if path == "/api/clipboard":
+                    token = self._extract_request_token(query_params)
+                    if not bridge.is_valid_token(token):
+                        self._send_json(
+                            HTTPStatus.UNAUTHORIZED,
+                            {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                        )
+                        return
+                    try:
+                        text = get_clipboard_text()
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "text": text,
+                                "history": get_clipboard_history(),
+                                "timestamp": int(time.time()),
+                            },
+                        )
+                    except Exception as exc:
+                        self._send_json(
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                            {"ok": False, "error": "clipboard_error", "message": str(exc)},
+                        )
+                    return
+
+                if path == "/api/drop/files":
+                    token = self._extract_request_token(query_params)
+                    if not bridge.is_valid_token(token):
+                        self._send_json(
+                            HTTPStatus.UNAUTHORIZED,
+                            {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "drop_dir": str(bridge.lan_drop.drop_dir),
+                            "files": bridge.lan_drop.list_files(),
+                        },
+                    )
+                    return
+
+                if path.startswith("/api/drop/files/"):
+                    token = self._extract_request_token(query_params)
+                    if not bridge.is_valid_token(token):
+                        self._send_json(
+                            HTTPStatus.UNAUTHORIZED,
+                            {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                        )
+                        return
+                    raw_name = unquote(path[len("/api/drop/files/") :])
+                    self._stream_drop_file(raw_name)
+                    return
+
+                if path.startswith("/apps/"):
+                    self._serve_mounted_app(path)
+                    return
+
                 self._serve_static(path)
+
+            def do_DELETE(self) -> None:
+                parsed = urlparse(self.path)
+                path = parsed.path
+                query_params = parse_qs(parsed.query)
+
+                if not path.startswith("/api/drop/files/"):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+                    return
+
+                token = self._extract_request_token(query_params)
+                if not bridge.is_valid_token(token):
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                    )
+                    return
+
+                raw_name = unquote(path[len("/api/drop/files/") :])
+                deleted = bridge.lan_drop.delete_file(raw_name)
+                if not deleted:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "file_not_found", "message": "Archivo no encontrado."},
+                    )
+                    return
+
+                files = bridge.lan_drop.list_files()
+                bridge.broadcast_payload(
+                    {"event": "drop_updated", "files": files, "timestamp": int(time.time())},
+                    event_name="drop",
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "message": "Archivo eliminado.", "files": files},
+                )
 
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
+                query_params = parse_qs(parsed.query)
+
+                if parsed.path == "/api/drop/upload":
+                    self._handle_drop_upload(query_params)
+                    return
+
+                if parsed.path == "/api/clipboard":
+                    self._handle_clipboard_post(query_params)
+                    return
+
                 if parsed.path != "/api/command":
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
@@ -648,6 +770,203 @@ class NavajaBridge:
                 finally:
                     bridge.unregister_sse_client(client_queue)
 
+            def _handle_clipboard_post(self, query_params: dict[str, list[str]]) -> None:
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_content_length"},
+                    )
+                    return
+
+                if content_length <= 0 or content_length > MAX_CLIPBOARD_BODY_BYTES:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"ok": False, "error": "clipboard_too_large", "message": "Texto demasiado grande."},
+                    )
+                    return
+
+                raw_body = self.rfile.read(content_length)
+                try:
+                    payload = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_json", "message": "JSON inválido."},
+                    )
+                    return
+
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_payload"})
+                    return
+
+                token = self._extract_request_token(query_params) or payload.get("token")
+                if not bridge.is_valid_token(token):
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                    )
+                    return
+
+                text = payload.get("text")
+                if not isinstance(text, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "missing_text", "message": "Falta el campo 'text'."},
+                    )
+                    return
+
+                try:
+                    saved_text = set_clipboard_text(text)
+                except Exception as exc:
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"ok": False, "error": "clipboard_error", "message": str(exc)},
+                    )
+                    return
+
+                resp_data = {
+                    "ok": True,
+                    "text": saved_text,
+                    "history": get_clipboard_history(),
+                    "timestamp": int(time.time()),
+                    "message": "Portapapeles del PC actualizado.",
+                }
+                bridge.broadcast_payload(
+                    {"event": "clipboard_updated", "timestamp": resp_data["timestamp"]},
+                    event_name="clipboard",
+                )
+                self._send_json(HTTPStatus.OK, resp_data)
+
+            def _handle_drop_upload(self, query_params: dict[str, list[str]]) -> None:
+                token = self._extract_request_token(query_params)
+                if not bridge.is_valid_token(token):
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "error": "unauthorized", "message": "Token inválido."},
+                    )
+                    return
+
+                try:
+                    content_length = int(self.headers.get("Content-Length", "-1"))
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_content_length"},
+                    )
+                    return
+
+                if content_length < 0 or content_length > bridge.lan_drop.max_upload_bytes:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"ok": False, "error": "file_too_large", "message": "Archivo demasiado grande."},
+                    )
+                    return
+
+                raw_name = self.headers.get("X-File-Name", "")
+                if raw_name:
+                    raw_name = unquote(raw_name)
+                elif query_params.get("name"):
+                    raw_name = query_params["name"][0]
+
+                try:
+                    saved = bridge.lan_drop.save_stream(raw_name, self.rfile, content_length)
+                except ValueError as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_upload", "message": str(exc)},
+                    )
+                    return
+                except Exception as exc:
+                    bridge.logger.warning("Error subiendo archivo en LAN Drop: %s", exc)
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"ok": False, "error": "upload_failed", "message": str(exc)},
+                    )
+                    return
+
+                bridge.logger.info("LAN Drop recibido: %s (%d bytes)", saved["name"], saved["size"])
+                files = bridge.lan_drop.list_files()
+                bridge.broadcast_payload(
+                    {"event": "drop_updated", "files": files, "timestamp": int(time.time())},
+                    event_name="drop",
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "file": saved,
+                        "files": files,
+                        "message": f"Guardado en el PC: {saved['name']}",
+                    },
+                )
+
+            def _stream_drop_file(self, raw_name: str) -> None:
+                target = bridge.lan_drop.resolve_existing_file(raw_name)
+                if target is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": "file_not_found", "message": "Archivo no encontrado."},
+                    )
+                    return
+
+                try:
+                    file_size = target.stat().st_size
+                except OSError:
+                    self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "No se pudo leer el archivo")
+                    return
+
+                ctype, _ = mimetypes.guess_type(str(target))
+                if not ctype:
+                    ctype = "application/octet-stream"
+
+                ascii_fallback = target.name.encode("ascii", "ignore").decode("ascii").replace('"', "_") or "archivo"
+                encoded_name = quote(target.name)
+
+                self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+                )
+                self.end_headers()
+
+                try:
+                    with target.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(STREAM_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+            def _serve_mounted_app(self, raw_path: str) -> None:
+                rest = raw_path[len("/apps/") :]
+                if "/" not in rest:
+                    app_id = unquote(rest).strip()
+                    if app_id and bridge.service_manager.get_static_app_dir(app_id) is not None:
+                        self.send_response(HTTPStatus.MOVED_PERMANENTLY)
+                        self.send_header("Location", f"/apps/{quote(app_id)}/")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_error(HTTPStatus.NOT_FOUND, "App no registrada")
+                    return
+
+                app_id_part, rel_part = rest.split("/", 1)
+                app_id = unquote(app_id_part).strip()
+                app_dir = bridge.service_manager.get_static_app_dir(app_id)
+                if app_dir is None or not app_dir.is_dir():
+                    self.send_error(HTTPStatus.NOT_FOUND, "App no disponible")
+                    return
+
+                self._serve_file_from_root(app_dir, "/" + rel_part)
+
             def _serve_static(self, raw_path: str) -> None:
                 if not DOCS_DIR.is_dir():
                     self._send_json(
@@ -655,14 +974,16 @@ class NavajaBridge:
                         {"ok": False, "error": "docs_dir_missing"},
                     )
                     return
+                self._serve_file_from_root(DOCS_DIR, raw_path)
 
+            def _serve_file_from_root(self, root_dir: Path, raw_path: str) -> None:
                 clean_rel = unquote(raw_path).lstrip("/")
                 if not clean_rel or clean_rel.endswith("/"):
                     clean_rel = f"{clean_rel}index.html"
 
                 try:
-                    candidate = (DOCS_DIR / clean_rel).resolve()
-                    if not candidate.is_relative_to(DOCS_DIR):
+                    candidate = (root_dir / clean_rel).resolve()
+                    if not candidate.is_relative_to(root_dir):
                         self.send_error(HTTPStatus.FORBIDDEN, "Acceso denegado")
                         return
                 except Exception:
@@ -713,6 +1034,14 @@ class NavajaBridge:
                 os.startfile(self.loopback_url)  # type: ignore[attr-defined]
         except OSError as exc:
             self.logger.error("No se pudo abrir el panel web: %s", exc)
+
+    def open_drop_folder(self) -> None:
+        drop_dir = self.lan_drop.ensure_dir()
+        try:
+            if os.name == "nt":
+                os.startfile(str(drop_dir))  # type: ignore[attr-defined]
+        except OSError as exc:
+            self.logger.error("No se pudo abrir la carpeta LAN Drop: %s", exc)
 
     def open_logs_folder(self) -> None:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -828,6 +1157,9 @@ class NavajaBridge:
         def on_open_web(icon: Any, item: Any) -> None:
             self.open_web_panel()
 
+        def on_open_drop(icon: Any, item: Any) -> None:
+            self.open_drop_folder()
+
         def on_open_logs(icon: Any, item: Any) -> None:
             self.open_logs_folder()
 
@@ -845,6 +1177,7 @@ class NavajaBridge:
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Abrir panel web", on_open_web),
+            pystray.MenuItem("Abrir carpeta LAN Drop", on_open_drop),
             pystray.MenuItem("Abrir carpeta de logs", on_open_logs),
             pystray.MenuItem("Recargar services.json", on_reload),
             pystray.Menu.SEPARATOR,

@@ -67,6 +67,7 @@ class ServiceManager:
         self._services_path = services_path
         self._lock = threading.RLock()
         self._services: dict[str, ServiceDefinition] = {}
+        self._static_apps: dict[str, Path] = {}
         self._launched_pids: dict[str, int] = {}
         self.reload()
 
@@ -145,13 +146,34 @@ class ServiceManager:
                     now_bar=now_bar_cfg,
                 )
 
+            loaded_apps: dict[str, Path] = {}
+            raw_apps = raw.get("static_apps", {})
+            if isinstance(raw_apps, dict):
+                for app_id, app_entry in raw_apps.items():
+                    if not isinstance(app_id, str) or not app_id.strip():
+                        continue
+                    if not isinstance(app_entry, dict):
+                        continue
+                    dir_raw = str(app_entry.get("directory", "")).strip()
+                    if dir_raw:
+                        loaded_apps[app_id.strip()] = Path(dir_raw).resolve()
+
             self._services = loaded
+            self._static_apps = loaded_apps
             # Limpiar PIDs rastreados de servicios que ya no existan
             self._launched_pids = {
                 sid: pid for sid, pid in self._launched_pids.items() if sid in loaded
             }
-            logger.info("services.json cargado correctamente (%d servicios).", len(loaded))
+            logger.info(
+                "services.json cargado correctamente (%d servicios, %d apps estáticas).",
+                len(loaded),
+                len(loaded_apps),
+            )
             return True, f"Servicios recargados ({len(loaded)})."
+
+    def get_static_app_dir(self, app_id: str) -> Path | None:
+        with self._lock:
+            return self._static_apps.get(app_id)
 
     def list_service_ids(self) -> list[str]:
         with self._lock:
